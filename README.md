@@ -19,37 +19,6 @@
   </tr>
 </table>
 
-## Screenshots
-
-<table width="100%">
-  <tr>
-    <th width="50%">Untitled Alert Dialog ("Save project")</th>
-    <th width="50%">Native Tooltip</th>
-  </tr>
-  <tr>
-    <td align="center" valign="middle"><img src="assets/dialog.png" width="329" alt="Dark Save project dialog"></td>
-    <td align="center" valign="middle"><img src="assets/tooltip.png" width="195" alt="Dark native tooltip"></td>
-  </tr>
-</table>
-
-<details>
-<summary>Menu Bar Dropdown & Right-Click Context Menu</summary>
-
-<br>
-
-<table width="100%">
-  <tr>
-    <th width="50%">Menu Bar Dropdown</th>
-    <th width="50%">Right-Click Context Menu</th>
-  </tr>
-  <tr>
-    <td align="center" valign="top"><img src="assets/menu-file.png" height="460" alt="Dark File dropdown menu"></td>
-    <td align="center" valign="top"><img src="assets/menu-context.png" height="460" alt="Dark timeline context menu"></td>
-  </tr>
-</table>
-
-</details>
-
 ## Supported Applications
 
 - Adobe Premiere Pro (and Beta)
@@ -149,3 +118,5 @@ MIT License. See [LICENSE](LICENSE).
 ## Disclaimer
 
 DarkFrame is an unofficial third-party utility and is not affiliated with, endorsed by, or sponsored by Adobe Inc. Adobe, Premiere Pro, After Effects, Media Encoder, and Audition are registered trademarks or trademarks of Adobe in the United States and/or other countries.
+
+DarkFrame is maintained as a workaround until Adobe adds official native Windows dark mode support for title bars, menus, and dialogs across these apps. Once Adobe addresses this officially, this repository will be archived.
