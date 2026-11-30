@@ -1,0 +1,11 @@
+dist/
+release/
+*.res
+*.o
+*.obj
+*.exe
+*.dll
+*.zip
+config.ini
+.vs/
+.vscode/

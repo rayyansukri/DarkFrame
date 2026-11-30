@@ -1,0 +1,1389 @@
+#include "Shared.h"
+#include <commctrl.h>
+#include <uxtheme.h>
+#include <algorithm>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+enum CtrlId : int {
+    IDC_CHK_PREMIERE   = 202,
+    IDC_CHK_AE         = 203,
+    IDC_CHK_ENCODER    = 204,
+    IDC_CHK_AUDITION   = 205,
+
+    IDC_CHK_SEPARATOR  = 301,
+    IDC_CHK_STARTUP    = 302,
+
+    IDC_BTN_START      = 401,
+    IDC_BTN_STOP       = 402,
+};
+
+constexpr UINT_PTR kTimerScan         = 1;
+constexpr UINT_PTR kTimerHousekeeping = 2;
+constexpr UINT_PTR kTimerAutoSettle   = 3;
+
+constexpr DWORD kPendingPollMs     = 50;
+constexpr DWORD kPendingMaxWaitMs  = 8000;
+constexpr DWORD kCoalesceScanMs    = 35;
+constexpr DWORD kAutoSettleMs      = 350;
+constexpr DWORD kHousekeepMs       = 3000;
+
+constexpr COLORREF kUiBg           = df::colors::kDarkest;
+constexpr COLORREF kUiTitleBg      = df::colors::kDarkest;
+constexpr COLORREF kUiText         = df::colors::kText;
+constexpr COLORREF kUiGroupBorder  = df::colors::kBorder;
+constexpr COLORREF kUiStatusBorder = df::colors::kBorder;
+constexpr COLORREF kUiStatusText   = df::colors::kMuted;
+
+constexpr COLORREF kBtnBg          = df::colors::kSurface;
+constexpr COLORREF kBtnBgHover     = df::colors::kBorder;
+constexpr COLORREF kBtnBgPressed   = df::colors::kDarkest;
+constexpr COLORREF kBtnText        = df::colors::kText;
+constexpr COLORREF kBtnTextHover   = df::colors::kWhite;
+constexpr COLORREF kBtnHi          = df::colors::kBorder;
+constexpr COLORREF kBtnLo          = df::colors::kBlack;
+
+struct PatchedInfo {
+    DWORD          pid          = 0;
+    df::TargetApp app          = df::TargetApp::None;
+    df::ThemeMode appliedMode  = df::ThemeMode::Restore;
+    df::ThemeMode lastAutoMode = df::ThemeMode::Darkest;
+    bool           appliedSep   = false;
+};
+
+HWND          g_hSettingsWnd = nullptr;
+std::wstring  g_dllPath;
+std::wstring  g_configPath;
+df::AppConfig g_cfg;
+
+UINT          g_msgApply  = 0;
+UINT          g_msgShowUi = 0;
+UINT          g_msgStop   = 0;
+
+HWINEVENTHOOK g_hEvCreate = nullptr;
+HWINEVENTHOOK g_hEvShow   = nullptr;
+HWINEVENTHOOK g_hEvHide   = nullptr;
+HWINEVENTHOOK g_hEvName   = nullptr;
+HWINEVENTHOOK g_hEvFg     = nullptr;
+
+std::unordered_map<DWORD, df::TargetApp> g_pidCache;
+std::unordered_map<HWND, PatchedInfo>     g_patchedMain;
+std::unordered_map<HWND, ULONGLONG>       g_pendingMain;
+std::unordered_map<HWND, PatchedInfo>     g_patchedAux;
+ULONGLONG                                 g_lastPidCacheClear = 0;
+
+constexpr int kClientW = 336;
+constexpr int kClientH = 236;
+
+bool   g_serviceRunning = false;
+UINT   g_dpi            = 96;
+HFONT  g_hUiFont        = nullptr;
+HFONT  g_hStatusFont    = nullptr;
+HBRUSH g_hbrUiBg        = nullptr;
+HWND   g_hoveredBtn     = nullptr;
+
+using fnGetDpiForWindow          = UINT(WINAPI*)(HWND);
+using fnAdjustWindowRectExForDpi = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+fnGetDpiForWindow          g_pGetDpiForWindow          = nullptr;
+fnAdjustWindowRectExForDpi g_pAdjustWindowRectExForDpi = nullptr;
+
+int S(int px) {
+    return MulDiv(px, static_cast<int>(g_dpi), 96);
+}
+
+UINT QueryDpi(HWND hwnd) {
+    if (!g_pGetDpiForWindow) {
+        HMODULE hUser = GetModuleHandleW(L"user32.dll");
+        if (hUser) {
+            g_pGetDpiForWindow          = df::LoadProc<fnGetDpiForWindow>(hUser, "GetDpiForWindow");
+            g_pAdjustWindowRectExForDpi = df::LoadProc<fnAdjustWindowRectExForDpi>(hUser, "AdjustWindowRectExForDpi");
+        }
+    }
+    if (g_pGetDpiForWindow && hwnd) {
+        UINT d = g_pGetDpiForWindow(hwnd);
+        if (d > 0) return d;
+    }
+    HDC hdc = GetDC(nullptr);
+    UINT d = 96;
+    if (hdc) {
+        d = static_cast<UINT>(GetDeviceCaps(hdc, LOGPIXELSY));
+        ReleaseDC(nullptr, hdc);
+    }
+    return d > 0 ? d : 96;
+}
+
+bool IsStartupEnabled() {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                      0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0;
+    DWORD size = 0;
+    bool exists = (RegQueryValueExW(hKey, df::kStartupValueName, nullptr, &type, nullptr, &size) == ERROR_SUCCESS
+                   && (type == REG_SZ || type == REG_EXPAND_SZ) && size > sizeof(wchar_t));
+    RegCloseKey(hKey);
+    return exists;
+}
+
+bool SetStartupEnabled(bool enable) {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                      0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    LSTATUS st = ERROR_SUCCESS;
+    if (enable) {
+        std::wstring cmd = L"\"" + df::GetExecutablePath() + L"\" --background";
+        st = RegSetValueExW(
+            hKey,
+            df::kStartupValueName,
+            0,
+            REG_SZ,
+            reinterpret_cast<const BYTE*>(cmd.c_str()),
+            static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t))
+        );
+    } else {
+        st = RegDeleteValueW(hKey, df::kStartupValueName);
+        if (st == ERROR_FILE_NOT_FOUND) st = ERROR_SUCCESS;
+    }
+    RegCloseKey(hKey);
+    return (st == ERROR_SUCCESS);
+}
+
+void SyncStartupPathIfEnabled() {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                      0, KEY_QUERY_VALUE, &hKey) != ERROR_SUCCESS) {
+        return;
+    }
+    DWORD type = 0;
+    DWORD size = 0;
+    LSTATUS st = RegQueryValueExW(hKey, df::kStartupValueName, nullptr, &type, nullptr, &size);
+    if (st == ERROR_SUCCESS && (type == REG_SZ || type == REG_EXPAND_SZ) && size > sizeof(wchar_t)) {
+        std::wstring current(size / sizeof(wchar_t), L'\0');
+        if (RegQueryValueExW(hKey, df::kStartupValueName, nullptr, &type,
+                             reinterpret_cast<BYTE*>(current.data()), &size) == ERROR_SUCCESS) {
+            while (!current.empty() && current.back() == L'\0') current.pop_back();
+            const std::wstring expected = L"\"" + df::GetExecutablePath() + L"\" --background";
+            if (_wcsicmp(current.c_str(), expected.c_str()) != 0) {
+                RegCloseKey(hKey);
+                SetStartupEnabled(true);
+                return;
+            }
+        }
+    }
+    RegCloseKey(hKey);
+}
+
+df::TargetApp GetAdobeAppForPid(DWORD pid) {
+    if (pid == 0 || pid == GetCurrentProcessId()) return df::TargetApp::None;
+
+    auto it = g_pidCache.find(pid);
+    if (it != g_pidCache.end()) return it->second;
+
+    HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hProc) {
+
+        return df::TargetApp::None;
+    }
+
+    df::TargetApp app = df::TargetApp::None;
+    wchar_t path[MAX_PATH * 2] = {};
+    DWORD len = static_cast<DWORD>(std::size(path));
+    bool queried = (QueryFullProcessImageNameW(hProc, 0, path, &len) != 0);
+    CloseHandle(hProc);
+
+    if (!queried) return df::TargetApp::None;
+
+    const wchar_t* name = wcsrchr(path, L'\\');
+    name = name ? name + 1 : path;
+    app = df::IdentifyTargetProcessName(name);
+
+    g_pidCache[pid] = app;
+    return app;
+}
+
+bool IsTransientOverlayWindow(HWND hwnd) {
+    if (!hwnd) return true;
+    wchar_t cls[64] = {};
+    if (GetClassNameW(hwnd, cls, 64) > 0) {
+        if (wcscmp(cls, L"#32768") == 0) return true;
+        if (_wcsicmp(cls, L"tooltips_class32") == 0) return true;
+    }
+    return false;
+}
+
+df::ThemeMode SampleAdobeTheme(HWND hwnd, DWORD adobePid, df::ThemeMode fallback) {
+    if (!IsWindow(hwnd) || !IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+        return fallback;
+    }
+
+    DWORD threadId = GetWindowThreadProcessId(hwnd, nullptr);
+    GUITHREADINFO gti = {};
+    gti.cbSize = sizeof(gti);
+    if (GetGUIThreadInfo(threadId, &gti)) {
+        if ((gti.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE)) != 0) {
+            return fallback;
+        }
+    }
+
+    RECT rcClient = {};
+    if (!GetClientRect(hwnd, &rcClient)) return fallback;
+    const int w = rcClient.right - rcClient.left;
+    const int h = rcClient.bottom - rcClient.top;
+    if (w < 200 || h < 200) return fallback;
+
+    POINT topLeft = { 0, 0 };
+    ClientToScreen(hwnd, &topLeft);
+
+    HDC hdcScreen = GetDC(nullptr);
+    if (!hdcScreen) return fallback;
+
+    auto classifyLum = [](const std::vector<int>& lums) -> df::ThemeMode {
+        std::vector<int> sorted = lums;
+        std::sort(sorted.begin(), sorted.end());
+        const int med = sorted[sorted.size() / 2];
+        if (med > 160) return df::ThemeMode::Light;
+        if (med >= 44) return df::ThemeMode::Dark;
+        return df::ThemeMode::Darkest;
+    };
+
+    const int headerY = topLeft.y + 8;
+    const int xs[5] = {
+        topLeft.x + 8,
+        topLeft.x + 48,
+        topLeft.x + w / 2,
+        topLeft.x + w - 96,
+        topLeft.x + w - 8
+    };
+
+    std::vector<int> mainLums;
+    mainLums.reserve(5);
+
+    for (int x : xs) {
+        POINT pt = { x, headerY };
+        HWND hUnder = WindowFromPoint(pt);
+        if (!hUnder || IsTransientOverlayWindow(hUnder)) continue;
+        HWND hRoot = GetAncestor(hUnder, GA_ROOT);
+        if (hRoot != hwnd || IsTransientOverlayWindow(hRoot)) continue;
+
+        COLORREF c = GetPixel(hdcScreen, x, headerY);
+        if (c == CLR_INVALID) continue;
+        const int lum = (299 * GetRValue(c) + 587 * GetGValue(c) + 114 * GetBValue(c)) / 1000;
+        mainLums.push_back(lum);
+    }
+
+    if (!mainLums.empty()) {
+        ReleaseDC(nullptr, hdcScreen);
+        return classifyLum(mainLums);
+    }
+
+    const int bodyYs[3] = { topLeft.y + 180, topLeft.y + 260, topLeft.y + 340 };
+    std::vector<int> bodyLums;
+    bodyLums.reserve(3);
+
+    for (int y : bodyYs) {
+        if (y >= topLeft.y + h - 16) continue;
+        POINT pt = { topLeft.x + w - 24, y };
+        HWND hUnder = WindowFromPoint(pt);
+        if (!hUnder || IsTransientOverlayWindow(hUnder)) continue;
+        HWND hRoot = GetAncestor(hUnder, GA_ROOT);
+        if (IsTransientOverlayWindow(hRoot)) continue;
+
+        DWORD underPid = 0;
+        GetWindowThreadProcessId(hUnder, &underPid);
+        if (underPid != adobePid) continue;
+
+        COLORREF c = GetPixel(hdcScreen, pt.x, pt.y);
+        if (c == CLR_INVALID) continue;
+        const int lum = (299 * GetRValue(c) + 587 * GetGValue(c) + 114 * GetBValue(c)) / 1000;
+        bodyLums.push_back(lum);
+    }
+
+    ReleaseDC(nullptr, hdcScreen);
+
+    if (!bodyLums.empty()) {
+        return classifyLum(bodyLums);
+    }
+    return fallback;
+}
+
+df::ThemeMode ResolveThemeForWindow(HWND hwnd, DWORD pid, df::ThemeMode prevAuto) {
+    if (g_cfg.theme != df::ThemeMode::Auto) {
+        return g_cfg.theme;
+    }
+    return SampleAdobeTheme(hwnd, pid, prevAuto);
+}
+
+void ApplyDirectDwmTitleBar(HWND hwnd, df::ThemeMode mode) {
+    if (!IsWindow(hwnd)) return;
+
+    if (mode == df::ThemeMode::Restore) {
+        BOOL useDark = FALSE;
+        if (FAILED(DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof(useDark)))) {
+            DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, &useDark, sizeof(useDark));
+        }
+        COLORREF defClr = DWMWA_COLOR_DEFAULT;
+        DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &defClr, sizeof(defClr));
+        return;
+    }
+
+    const df::ThemePalette pal = df::GetPalette(mode);
+    BOOL useDark = pal.useDarkDwm ? TRUE : FALSE;
+
+    if (FAILED(DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof(useDark)))) {
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, &useDark, sizeof(useDark));
+    }
+    DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &pal.captionBg, sizeof(pal.captionBg));
+}
+
+bool SendThemeToMainWindow(HWND hwnd, df::ThemeMode mode) {
+    const bool alreadyPatched = (GetPropW(hwnd, df::kPropPatched) != nullptr);
+    const LPARAM flags = g_cfg.menuBarSeparator ? df::kApplyFlagShowSeparator : 0;
+
+    if (alreadyPatched) {
+        DWORD_PTR res = 0;
+        LRESULT ok = SendMessageTimeoutW(
+            hwnd, g_msgApply, static_cast<WPARAM>(mode), flags,
+            SMTO_ABORTIFHUNG, 2000, &res
+        );
+        return (ok != 0);
+    }
+
+    if (mode == df::ThemeMode::Restore) return true;
+
+    HMODULE hDll = LoadLibraryW(g_dllPath.c_str());
+    if (!hDll) return false;
+
+    bool ok = false;
+    auto hookProc = df::LoadProc<HOOKPROC>(hDll, "HookProc");
+    if (hookProc) {
+        DWORD threadId = GetWindowThreadProcessId(hwnd, nullptr);
+        HHOOK hHook = SetWindowsHookExW(WH_CALLWNDPROC, hookProc, hDll, threadId);
+        if (hHook) {
+            DWORD_PTR res = 0;
+            SendMessageTimeoutW(
+                hwnd, g_msgApply, static_cast<WPARAM>(mode), flags,
+                SMTO_ABORTIFHUNG, 3000, &res
+            );
+            UnhookWindowsHookEx(hHook);
+            ok = (GetPropW(hwnd, df::kPropPatched) != nullptr);
+        }
+    }
+
+    FreeLibrary(hDll);
+    return ok;
+}
+
+bool HasPatchedMainForPid(DWORD pid) {
+    for (const auto& kv : g_patchedMain) {
+        if (kv.second.pid == pid && IsWindow(kv.first)) return true;
+    }
+    return false;
+}
+
+struct DiscoveredWindow {
+    HWND           hwnd;
+    DWORD          pid;
+    df::TargetApp app;
+    bool           hasMenu;
+};
+
+BOOL CALLBACK CollectAdobeWindowsProc(HWND hwnd, LPARAM lParam) {
+    if (!IsWindowVisible(hwnd)) return TRUE;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+
+    const df::TargetApp app = GetAdobeAppForPid(pid);
+    if (app == df::TargetApp::None) return TRUE;
+
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if ((style & WS_CHILD) != 0) return TRUE;
+
+    const bool hasCaption = ((style & WS_CAPTION) == WS_CAPTION);
+    const bool wasStripped = (GetPropW(hwnd, df::kPropStrippedCaption) != nullptr);
+    if (!hasCaption && !wasStripped) return TRUE;
+
+    auto* out = reinterpret_cast<std::vector<DiscoveredWindow>*>(lParam);
+    out->push_back({ hwnd, pid, app, GetMenu(hwnd) != nullptr });
+    return TRUE;
+}
+
+void ProcessMainWindow(const DiscoveredWindow& w) {
+    const bool enabled = g_cfg.IsAppEnabled(w.app);
+    auto it = g_patchedMain.find(w.hwnd);
+
+    if (!enabled) {
+        g_pendingMain.erase(w.hwnd);
+        if (it != g_patchedMain.end() || GetPropW(w.hwnd, df::kPropPatched) != nullptr) {
+            SendThemeToMainWindow(w.hwnd, df::ThemeMode::Restore);
+            g_patchedMain.erase(w.hwnd);
+        }
+        return;
+    }
+
+    if (it != g_patchedMain.end() && it->second.pid == w.pid) {
+        const df::ThemeMode targetMode = ResolveThemeForWindow(w.hwnd, w.pid, it->second.lastAutoMode);
+        if (g_cfg.theme == df::ThemeMode::Auto) {
+            it->second.lastAutoMode = targetMode;
+        }
+        if (it->second.appliedMode != targetMode ||
+            it->second.appliedSep  != g_cfg.menuBarSeparator ||
+            GetPropW(w.hwnd, df::kPropPatched) == nullptr) {
+            if (SendThemeToMainWindow(w.hwnd, targetMode)) {
+                it->second.appliedMode = targetMode;
+                it->second.appliedSep  = g_cfg.menuBarSeparator;
+            }
+        }
+        return;
+    }
+
+    const df::ThemeMode initialMode = ResolveThemeForWindow(w.hwnd, w.pid, df::ThemeMode::Darkest);
+    ApplyDirectDwmTitleBar(w.hwnd, initialMode);
+
+    HMENU hMenu = GetMenu(w.hwnd);
+    const bool menuReady = (hMenu != nullptr && GetMenuItemCount(hMenu) > 0);
+    if (!menuReady) {
+        const ULONGLONG now = GetTickCount64();
+        if (g_pendingMain.find(w.hwnd) == g_pendingMain.end()) {
+            g_pendingMain[w.hwnd] = now;
+        }
+        if (g_hSettingsWnd) SetTimer(g_hSettingsWnd, kTimerScan, kPendingPollMs, nullptr);
+        return;
+    }
+
+    if (SendThemeToMainWindow(w.hwnd, initialMode)) {
+        g_patchedMain[w.hwnd] = { w.pid, w.app, initialMode, initialMode, g_cfg.menuBarSeparator };
+        g_pendingMain.erase(w.hwnd);
+    } else {
+        const ULONGLONG now = GetTickCount64();
+        if (g_pendingMain.find(w.hwnd) == g_pendingMain.end()) {
+            g_pendingMain[w.hwnd] = now;
+        }
+        if (g_hSettingsWnd) SetTimer(g_hSettingsWnd, kTimerScan, kPendingPollMs, nullptr);
+    }
+}
+
+void ProcessAuxWindow(const DiscoveredWindow& w) {
+    const bool enabled = g_cfg.IsAppEnabled(w.app);
+    auto it = g_patchedAux.find(w.hwnd);
+
+    if (!enabled) {
+        if (it != g_patchedAux.end()) {
+            ApplyDirectDwmTitleBar(w.hwnd, df::ThemeMode::Restore);
+            g_patchedAux.erase(w.hwnd);
+        }
+        return;
+    }
+
+    df::ThemeMode targetMode = (g_cfg.theme == df::ThemeMode::Auto) ? df::ThemeMode::Darkest : g_cfg.theme;
+    if (g_cfg.theme == df::ThemeMode::Auto) {
+        for (const auto& kv : g_patchedMain) {
+            if (kv.second.pid == w.pid) {
+                targetMode = kv.second.lastAutoMode;
+                break;
+            }
+        }
+    }
+
+    if (it == g_patchedAux.end() || it->second.pid != w.pid || it->second.appliedMode != targetMode) {
+        ApplyDirectDwmTitleBar(w.hwnd, targetMode);
+        if (GetPropW(w.hwnd, df::kPropStrippedCaption) != nullptr) {
+            COLORREF borderClr = (targetMode == df::ThemeMode::Light) ? df::colors::kSilver : df::colors::kBorder;
+            DwmSetWindowAttribute(w.hwnd, DWMWA_BORDER_COLOR, &borderClr, sizeof(borderClr));
+        }
+        g_patchedAux[w.hwnd] = { w.pid, w.app, targetMode, targetMode };
+    }
+    df::TryStripBlankAlertCaption(w.hwnd, targetMode);
+
+    if (!HasPatchedMainForPid(w.pid)) {
+        const ULONGLONG now = GetTickCount64();
+        auto pit = g_pendingMain.find(w.hwnd);
+        if (pit == g_pendingMain.end()) {
+            g_pendingMain[w.hwnd] = now;
+            if (g_hSettingsWnd) SetTimer(g_hSettingsWnd, kTimerScan, kPendingPollMs, nullptr);
+        } else if (now - pit->second < kPendingMaxWaitMs) {
+            if (g_hSettingsWnd) SetTimer(g_hSettingsWnd, kTimerScan, kPendingPollMs, nullptr);
+        } else {
+            g_pendingMain.erase(pit);
+        }
+    }
+}
+
+void ScanAndApplyAll() {
+    std::vector<DiscoveredWindow> windows;
+    windows.reserve(16);
+    EnumWindows(CollectAdobeWindowsProc, reinterpret_cast<LPARAM>(&windows));
+
+    for (const auto& w : windows) {
+        if (w.hasMenu) ProcessMainWindow(w);
+    }
+
+    for (const auto& w : windows) {
+        if (!w.hasMenu) ProcessAuxWindow(w);
+    }
+}
+
+void PruneClosedWindows() {
+    for (auto it = g_patchedMain.begin(); it != g_patchedMain.end();) {
+        it = IsWindow(it->first) ? ++it : g_patchedMain.erase(it);
+    }
+    for (auto it = g_pendingMain.begin(); it != g_pendingMain.end();) {
+        it = IsWindow(it->first) ? ++it : g_pendingMain.erase(it);
+    }
+    for (auto it = g_patchedAux.begin(); it != g_patchedAux.end();) {
+        it = IsWindow(it->first) ? ++it : g_patchedAux.erase(it);
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    if (now - g_lastPidCacheClear > 30000) {
+        g_pidCache.clear();
+        g_lastPidCacheClear = now;
+    }
+}
+
+void CALLBACK WinEventProc(
+    HWINEVENTHOOK , DWORD event, HWND hwnd,
+    LONG idObject, LONG idChild, DWORD , DWORD
+) {
+    if (!g_serviceRunning || !hwnd || idObject != OBJID_WINDOW || idChild != CHILDID_SELF) return;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    const df::TargetApp app = GetAdobeAppForPid(pid);
+    if (app == df::TargetApp::None) return;
+
+    if ((event == EVENT_OBJECT_CREATE || event == EVENT_OBJECT_SHOW || event == EVENT_SYSTEM_FOREGROUND)
+        && g_cfg.IsAppEnabled(app)) {
+        const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if ((style & WS_CHILD) == 0 &&
+            (((style & WS_CAPTION) == WS_CAPTION) || ((style & WS_DLGFRAME) != 0))) {
+            df::ThemeMode targetMode = (g_cfg.theme == df::ThemeMode::Auto) ? df::ThemeMode::Darkest : g_cfg.theme;
+            if (g_cfg.theme == df::ThemeMode::Auto) {
+                for (const auto& kv : g_patchedMain) {
+                    if (kv.second.pid == pid) {
+                        targetMode = kv.second.lastAutoMode;
+                        break;
+                    }
+                }
+            }
+
+            HMENU hMenu = GetMenu(hwnd);
+            bool alreadySame = false;
+            if (hMenu != nullptr) {
+                auto mit = g_patchedMain.find(hwnd);
+                alreadySame = (mit != g_patchedMain.end() && mit->second.pid == pid && mit->second.appliedMode == targetMode);
+            } else {
+                auto ait = g_patchedAux.find(hwnd);
+                alreadySame = (ait != g_patchedAux.end() && ait->second.pid == pid && ait->second.appliedMode == targetMode);
+            }
+
+            if (!alreadySame) {
+                ApplyDirectDwmTitleBar(hwnd, targetMode);
+            }
+
+            static bool s_inDirectInject = false;
+            if (hMenu != nullptr && GetMenuItemCount(hMenu) > 0 && IsWindowVisible(hwnd) && !s_inDirectInject) {
+
+                if (GetPropW(hwnd, df::kPropPatched) == nullptr) {
+                    s_inDirectInject = true;
+                    if (SendThemeToMainWindow(hwnd, targetMode)) {
+                        g_patchedMain[hwnd] = { pid, app, targetMode, targetMode, g_cfg.menuBarSeparator };
+                        g_pendingMain.erase(hwnd);
+                    }
+                    s_inDirectInject = false;
+                }
+            } else if (hMenu == nullptr) {
+                g_patchedAux[hwnd] = { pid, app, targetMode, targetMode };
+                if (event == EVENT_OBJECT_SHOW || event == EVENT_SYSTEM_FOREGROUND) {
+                    df::TryStripBlankAlertCaption(hwnd, targetMode);
+                }
+
+                if (!HasPatchedMainForPid(pid)) {
+                    const ULONGLONG now = GetTickCount64();
+                    if (g_pendingMain.find(hwnd) == g_pendingMain.end()) {
+                        g_pendingMain[hwnd] = now;
+                    }
+                }
+            }
+        }
+    }
+
+    if (g_hSettingsWnd) {
+        SetTimer(g_hSettingsWnd, kTimerScan, kCoalesceScanMs, nullptr);
+        if (g_cfg.theme == df::ThemeMode::Auto &&
+            (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_SHOW)) {
+            SetTimer(g_hSettingsWnd, kTimerAutoSettle, kAutoSettleMs, nullptr);
+        }
+    }
+}
+
+void InstallWinEventHooks() {
+    const DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+    g_hEvCreate = SetWinEventHook(EVENT_OBJECT_CREATE,     EVENT_OBJECT_CREATE,     nullptr, WinEventProc, 0, 0, flags);
+    g_hEvShow   = SetWinEventHook(EVENT_OBJECT_SHOW,       EVENT_OBJECT_SHOW,       nullptr, WinEventProc, 0, 0, flags);
+    g_hEvHide   = SetWinEventHook(EVENT_OBJECT_HIDE,       EVENT_OBJECT_HIDE,       nullptr, WinEventProc, 0, 0, flags);
+    g_hEvName   = SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, nullptr, WinEventProc, 0, 0, flags);
+    g_hEvFg     = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, WinEventProc, 0, 0, flags);
+}
+
+void UninstallWinEventHooks() {
+    if (g_hEvCreate) { UnhookWinEvent(g_hEvCreate); g_hEvCreate = nullptr; }
+    if (g_hEvShow)   { UnhookWinEvent(g_hEvShow);   g_hEvShow   = nullptr; }
+    if (g_hEvHide)   { UnhookWinEvent(g_hEvHide);   g_hEvHide   = nullptr; }
+    if (g_hEvName)   { UnhookWinEvent(g_hEvName);   g_hEvName   = nullptr; }
+    if (g_hEvFg)     { UnhookWinEvent(g_hEvFg);     g_hEvFg     = nullptr; }
+}
+
+void RestoreAllPatchedWindows() {
+    for (const auto& kv : g_patchedMain) {
+        if (IsWindow(kv.first)) {
+            SendThemeToMainWindow(kv.first, df::ThemeMode::Restore);
+        }
+    }
+    for (const auto& kv : g_patchedAux) {
+        if (IsWindow(kv.first)) {
+            ApplyDirectDwmTitleBar(kv.first, df::ThemeMode::Restore);
+        }
+    }
+    g_patchedMain.clear();
+    g_pendingMain.clear();
+    g_patchedAux.clear();
+}
+
+bool HasAnyAppEnabled() {
+    return g_cfg.premierePro || g_cfg.afterEffects || g_cfg.mediaEncoder || g_cfg.audition;
+}
+
+void UpdateServiceButtonsUi(HWND hwnd) {
+    const bool canStart = !g_serviceRunning && HasAnyAppEnabled();
+    HWND hStart = GetDlgItem(hwnd, IDC_BTN_START);
+    HWND hStop  = GetDlgItem(hwnd, IDC_BTN_STOP);
+    if (hStart) {
+        EnableWindow(hStart, canStart ? TRUE : FALSE);
+        if (g_hoveredBtn == hStart && !canStart) g_hoveredBtn = nullptr;
+        InvalidateRect(hStart, nullptr, FALSE);
+    }
+    if (hStop) {
+        EnableWindow(hStop, g_serviceRunning ? TRUE : FALSE);
+        if (g_hoveredBtn == hStop && !g_serviceRunning) g_hoveredBtn = nullptr;
+        InvalidateRect(hStop, nullptr, FALSE);
+    }
+    InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+void StartService(HWND hwnd) {
+    if (g_serviceRunning || !HasAnyAppEnabled()) return;
+    g_serviceRunning = true;
+    InstallWinEventHooks();
+    ScanAndApplyAll();
+    SetTimer(hwnd, kTimerHousekeeping, kHousekeepMs, nullptr);
+    UpdateServiceButtonsUi(hwnd);
+}
+
+void StopService(HWND hwnd) {
+    if (!g_serviceRunning) return;
+    g_serviceRunning = false;
+    KillTimer(hwnd, kTimerScan);
+    KillTimer(hwnd, kTimerAutoSettle);
+    KillTimer(hwnd, kTimerHousekeeping);
+    UninstallWinEventHooks();
+    RestoreAllPatchedWindows();
+    UpdateServiceButtonsUi(hwnd);
+}
+
+void RecreateUiFonts() {
+    if (g_hUiFont)     { DeleteObject(g_hUiFont);     g_hUiFont     = nullptr; }
+    if (g_hStatusFont) { DeleteObject(g_hStatusFont); g_hStatusFont = nullptr; }
+
+    g_hUiFont = CreateFontW(
+        -MulDiv(9, static_cast<int>(g_dpi), 72), 0, 0, 0, FW_NORMAL,
+        FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS,
+        L"Tahoma"
+    );
+    g_hStatusFont = CreateFontW(
+        -MulDiv(8, static_cast<int>(g_dpi), 72), 0, 0, 0, FW_NORMAL,
+        FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS,
+        L"Tahoma"
+    );
+}
+
+void ApplySettingsDarkTitleBar(HWND hwnd) {
+    BOOL useDark = TRUE;
+    if (FAILED(DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof(useDark)))) {
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, &useDark, sizeof(useDark));
+    }
+    COLORREF cap = kUiTitleBg;
+    DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &cap, sizeof(cap));
+}
+
+HWND CreateClassicCtrl(
+    HWND hParent, const wchar_t* cls, const wchar_t* text,
+    DWORD style, int x, int y, int w, int h, int id
+) {
+    HWND hCtrl = CreateWindowExW(
+        0, cls, text, WS_CHILD | WS_VISIBLE | style,
+        S(x), S(y), S(w), S(h),
+        hParent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
+        GetModuleHandleW(nullptr), nullptr
+    );
+    if (hCtrl) {
+
+        SetWindowTheme(hCtrl, L"", L"");
+        SendMessageW(hCtrl, WM_SETFONT, reinterpret_cast<WPARAM>(g_hUiFont), FALSE);
+    }
+    return hCtrl;
+}
+
+void LayoutSettingsControls(HWND hwnd) {
+    struct Spec { int id; int x, y, w, h; };
+    static const Spec kLayout[] = {
+        { IDC_CHK_PREMIERE,  24,  30, 142, 20 },
+        { IDC_CHK_AE,       174,  30, 136, 20 },
+        { IDC_CHK_ENCODER,   24,  52, 142, 20 },
+        { IDC_CHK_AUDITION, 174,  52, 136, 20 },
+
+        { IDC_CHK_SEPARATOR, 24, 112, 286, 20 },
+        { IDC_CHK_STARTUP,   24, 134, 286, 20 },
+
+        { IDC_BTN_START,     12, 174, 152, 28 },
+        { IDC_BTN_STOP,     172, 174, 152, 28 },
+    };
+
+    for (const auto& s : kLayout) {
+        HWND hCtrl = GetDlgItem(hwnd, s.id);
+        if (hCtrl) {
+            SendMessageW(hCtrl, WM_SETFONT, reinterpret_cast<WPARAM>(g_hUiFont), FALSE);
+            MoveWindow(hCtrl, S(s.x), S(s.y), S(s.w), S(s.h), TRUE);
+        }
+    }
+}
+
+void ResizeWindowToClient(HWND hwnd, int clientW, int clientH, bool centerOnScreen) {
+    RECT rc = { 0, 0, S(clientW), S(clientH) };
+    const DWORD style   = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+    const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+    if (g_pAdjustWindowRectExForDpi) {
+        g_pAdjustWindowRectExForDpi(&rc, style, FALSE, exStyle, g_dpi);
+    } else {
+        AdjustWindowRectEx(&rc, style, FALSE, exStyle);
+    }
+
+    const int winW = rc.right - rc.left;
+    const int winH = rc.bottom - rc.top;
+
+    if (centerOnScreen) {
+        RECT wa = {};
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+        const int x = wa.left + ((wa.right - wa.left) - winW) / 2;
+        const int y = wa.top  + ((wa.bottom - wa.top) - winH) / 2;
+        SetWindowPos(hwnd, nullptr, x, y, winW, winH, SWP_NOZORDER | SWP_NOACTIVATE);
+    } else {
+        SetWindowPos(hwnd, nullptr, 0, 0, winW, winH, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+void SyncControlsFromConfig(HWND hwnd) {
+    CheckDlgButton(hwnd, IDC_CHK_PREMIERE,  g_cfg.premierePro      ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, IDC_CHK_AE,        g_cfg.afterEffects     ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, IDC_CHK_ENCODER,   g_cfg.mediaEncoder     ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, IDC_CHK_AUDITION,  g_cfg.audition         ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, IDC_CHK_SEPARATOR, g_cfg.menuBarSeparator ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd, IDC_CHK_STARTUP,   IsStartupEnabled()     ? BST_CHECKED : BST_UNCHECKED);
+    UpdateServiceButtonsUi(hwnd);
+}
+
+LRESULT CALLBACK ClassicBtnSubclassProc(
+    HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
+    UINT_PTR uIdSubclass, DWORD_PTR
+) {
+    switch (uMsg) {
+        case WM_MOUSEMOVE:
+            if (IsWindowEnabled(hwnd) && g_hoveredBtn != hwnd) {
+                TRACKMOUSEEVENT tme = {};
+                tme.cbSize    = sizeof(tme);
+                tme.dwFlags   = TME_LEAVE;
+                tme.hwndTrack = hwnd;
+                TrackMouseEvent(&tme);
+                g_hoveredBtn = hwnd;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            break;
+
+        case WM_MOUSELEAVE:
+            if (g_hoveredBtn == hwnd) {
+                g_hoveredBtn = nullptr;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            break;
+
+        case WM_NCDESTROY:
+            if (g_hoveredBtn == hwnd) g_hoveredBtn = nullptr;
+            RemoveWindowSubclass(hwnd, ClassicBtnSubclassProc, uIdSubclass);
+            break;
+    }
+    return DefSubclassProc(hwnd, uMsg, wParam, lParam);
+}
+
+void DrawClassicActionButton(const DRAWITEMSTRUCT* dis, const wchar_t* label) {
+    HDC hdc = dis->hDC;
+    RECT rc = dis->rcItem;
+
+    const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
+    const bool pressed  = !disabled && ((dis->itemState & ODS_SELECTED) != 0);
+    const bool focused  = !disabled && ((dis->itemState & ODS_FOCUS) != 0);
+    const bool hovered  = !disabled && (g_hoveredBtn == dis->hwndItem);
+
+    COLORREF bg  = disabled ? kUiBg
+                 : (pressed ? kBtnBgPressed : (hovered ? kBtnBgHover : kBtnBg));
+    COLORREF txt = disabled ? kUiStatusText
+                 : ((pressed || hovered) ? kBtnTextHover : kBtnText);
+
+    HBRUSH hbrFill = CreateSolidBrush(bg);
+    FillRect(hdc, &rc, hbrFill);
+    DeleteObject(hbrFill);
+
+    if (disabled) {
+
+        HPEN hPen = CreatePen(PS_SOLID, 1, kUiGroupBorder);
+        HPEN hOldPen = static_cast<HPEN>(SelectObject(hdc, hPen));
+        HBRUSH hOldBr = static_cast<HBRUSH>(SelectObject(hdc, GetStockObject(HOLLOW_BRUSH)));
+        Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
+        SelectObject(hdc, hOldBr);
+        SelectObject(hdc, hOldPen);
+        DeleteObject(hPen);
+    } else {
+
+        HPEN hPenTL = CreatePen(PS_SOLID, 1, pressed ? kBtnLo : kBtnHi);
+        HPEN hPenBR = CreatePen(PS_SOLID, 1, pressed ? kBtnHi : kBtnLo);
+        HPEN hOldPen = static_cast<HPEN>(SelectObject(hdc, hPenTL));
+
+        MoveToEx(hdc, rc.left, rc.bottom - 1, nullptr);
+        LineTo(hdc, rc.left, rc.top);
+        LineTo(hdc, rc.right - 1, rc.top);
+
+        SelectObject(hdc, hPenBR);
+        MoveToEx(hdc, rc.right - 1, rc.top, nullptr);
+        LineTo(hdc, rc.right - 1, rc.bottom - 1);
+        LineTo(hdc, rc.left, rc.bottom - 1);
+
+        SelectObject(hdc, hOldPen);
+        DeleteObject(hPenTL);
+        DeleteObject(hPenBR);
+    }
+
+    RECT rcText = rc;
+    if (pressed) OffsetRect(&rcText, 1, 1);
+
+    HFONT    hOldFont = static_cast<HFONT>(SelectObject(hdc, g_hUiFont));
+    int      oldBk    = SetBkMode(hdc, TRANSPARENT);
+    COLORREF oldClr   = SetTextColor(hdc, txt);
+
+    DrawTextW(hdc, label, -1, &rcText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    SetTextColor(hdc, oldClr);
+    SetBkMode(hdc, oldBk);
+    SelectObject(hdc, hOldFont);
+
+    if (focused) {
+        RECT rcFocus = rc;
+        InflateRect(&rcFocus, -3, -3);
+        DrawFocusRect(hdc, &rcFocus);
+    }
+}
+
+void DrawDarkGroupFrame(HDC hdc, const wchar_t* title, int x, int y, int w, int h) {
+    const int sx = S(x);
+    const int sy = S(y);
+    const int sw = S(w);
+    const int sh = S(h);
+
+    HFONT hOldFont = static_cast<HFONT>(SelectObject(hdc, g_hUiFont));
+    SIZE  ts = {};
+    GetTextExtentPoint32W(hdc, title, static_cast<int>(wcslen(title)), &ts);
+
+    const int boxTop = sy + ts.cy / 2;
+    HPEN hPen    = CreatePen(PS_SOLID, 1, kUiGroupBorder);
+    HPEN hOldPen = static_cast<HPEN>(SelectObject(hdc, hPen));
+    HBRUSH hOldBr = static_cast<HBRUSH>(SelectObject(hdc, GetStockObject(HOLLOW_BRUSH)));
+
+    Rectangle(hdc, sx, boxTop, sx + sw, sy + sh);
+
+    SelectObject(hdc, hOldBr);
+    SelectObject(hdc, hOldPen);
+    DeleteObject(hPen);
+
+    const int padX = S(4);
+    RECT rcLabel = { sx + S(8) - padX, sy, sx + S(8) + ts.cx + padX, sy + ts.cy };
+    FillRect(hdc, &rcLabel, g_hbrUiBg);
+
+    int      oldBk  = SetBkMode(hdc, TRANSPARENT);
+    COLORREF oldClr = SetTextColor(hdc, kUiText);
+    RECT     rcTxt  = { sx + S(8), sy, sx + S(8) + ts.cx + 2, sy + ts.cy };
+    DrawTextW(hdc, title, -1, &rcTxt, DT_LEFT | DT_TOP | DT_SINGLELINE);
+
+    SetTextColor(hdc, oldClr);
+    SetBkMode(hdc, oldBk);
+    SelectObject(hdc, hOldFont);
+}
+
+void PaintStatusBar(HWND hwnd, HDC hdc) {
+    RECT rcClient = {};
+    GetClientRect(hwnd, &rcClient);
+
+    const int barH = S(22);
+    RECT rcBar = { 0, rcClient.bottom - barH, rcClient.right, rcClient.bottom };
+    FillRect(hdc, &rcBar, g_hbrUiBg);
+
+    HPEN hPen = CreatePen(PS_SOLID, 1, kUiStatusBorder);
+    HPEN hOldPen = static_cast<HPEN>(SelectObject(hdc, hPen));
+    MoveToEx(hdc, 0, rcBar.top, nullptr);
+    LineTo(hdc, rcClient.right, rcBar.top);
+    SelectObject(hdc, hOldPen);
+    DeleteObject(hPen);
+
+    const int dotSize = S(6);
+    const int dotX    = S(10);
+    const int dotY    = rcBar.top + 1 + ((rcBar.bottom - (rcBar.top + 1)) - dotSize) / 2;
+    {
+        COLORREF dotClr = g_serviceRunning ? kUiText : kUiStatusText;
+        HPEN hDotPen = CreatePen(PS_SOLID, 1, dotClr);
+        HPEN hPrevPen = static_cast<HPEN>(SelectObject(hdc, hDotPen));
+        HBRUSH hDotBr = g_serviceRunning ? CreateSolidBrush(dotClr) : nullptr;
+        HBRUSH hPrevBr = static_cast<HBRUSH>(SelectObject(
+            hdc, hDotBr ? static_cast<HGDIOBJ>(hDotBr) : GetStockObject(HOLLOW_BRUSH)));
+
+        Ellipse(hdc, dotX, dotY, dotX + dotSize, dotY + dotSize);
+
+        SelectObject(hdc, hPrevBr);
+        SelectObject(hdc, hPrevPen);
+        if (hDotBr) DeleteObject(hDotBr);
+        DeleteObject(hDotPen);
+    }
+
+    HFONT    hOldFont = static_cast<HFONT>(SelectObject(hdc, g_hStatusFont));
+    int      oldBk    = SetBkMode(hdc, TRANSPARENT);
+    COLORREF oldClr   = SetTextColor(hdc, g_serviceRunning ? kUiText : kUiStatusText);
+
+    const wchar_t* leftText  = g_serviceRunning ? L"Running" : L"Stopped";
+    const wchar_t* rightText = g_serviceRunning
+        ? L"You can close this window"
+        : (HasAnyAppEnabled() ? L"Ready to start" : L"Select at least one app");
+
+    RECT rcLeft = { dotX + dotSize + S(6), rcBar.top + 1, rcClient.right / 2, rcBar.bottom };
+    DrawTextW(hdc, leftText, -1, &rcLeft, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    SetTextColor(hdc, kUiStatusText);
+    RECT rcRight = { rcClient.right / 2 - S(40), rcBar.top + 1, rcClient.right - S(10), rcBar.bottom };
+    DrawTextW(hdc, rightText, -1, &rcRight, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+    SetTextColor(hdc, oldClr);
+    SetBkMode(hdc, oldBk);
+    SelectObject(hdc, hOldFont);
+}
+
+void TrimWorkingSet() {
+    SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
+}
+
+void ShowAndFocusSettings(HWND hwnd) {
+    SyncControlsFromConfig(hwnd);
+    if (!IsWindowVisible(hwnd)) {
+        ResizeWindowToClient(hwnd, kClientW, kClientH, true);
+
+        BOOL cloak = TRUE;
+        DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        DwmFlush();
+        cloak = FALSE;
+        DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    } else if (IsIconic(hwnd)) {
+        ShowWindow(hwnd, SW_RESTORE);
+    }
+    SetForegroundWindow(hwnd);
+}
+
+LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    if (g_msgShowUi != 0 && uMsg == g_msgShowUi) {
+        ShowAndFocusSettings(hwnd);
+        return 0;
+    }
+    if (g_msgStop != 0 && uMsg == g_msgStop) {
+        StopService(hwnd);
+        DestroyWindow(hwnd);
+        return 0;
+    }
+
+    switch (uMsg) {
+        case WM_CREATE: {
+            g_dpi = QueryDpi(hwnd);
+            RecreateUiFonts();
+            g_hbrUiBg = CreateSolidBrush(kUiBg);
+
+            ApplySettingsDarkTitleBar(hwnd);
+
+            if (g_msgShowUi) ChangeWindowMessageFilterEx(hwnd, g_msgShowUi, MSGFLT_ALLOW, nullptr);
+            if (g_msgStop)   ChangeWindowMessageFilterEx(hwnd, g_msgStop,   MSGFLT_ALLOW, nullptr);
+
+            CreateClassicCtrl(hwnd, L"BUTTON", L"Premiere Pro",  BS_AUTOCHECKBOX | WS_TABSTOP,  24,  30, 142, 20, IDC_CHK_PREMIERE);
+            CreateClassicCtrl(hwnd, L"BUTTON", L"After Effects", BS_AUTOCHECKBOX | WS_TABSTOP, 174,  30, 136, 20, IDC_CHK_AE);
+            CreateClassicCtrl(hwnd, L"BUTTON", L"Media Encoder", BS_AUTOCHECKBOX | WS_TABSTOP,  24,  52, 142, 20, IDC_CHK_ENCODER);
+            CreateClassicCtrl(hwnd, L"BUTTON", L"Audition",      BS_AUTOCHECKBOX | WS_TABSTOP, 174,  52, 136, 20, IDC_CHK_AUDITION);
+
+            CreateClassicCtrl(hwnd, L"BUTTON", L"Show menu bar separator",          BS_AUTOCHECKBOX | WS_TABSTOP, 24, 112, 286, 20, IDC_CHK_SEPARATOR);
+            CreateClassicCtrl(hwnd, L"BUTTON", L"Start automatically with Windows", BS_AUTOCHECKBOX | WS_TABSTOP, 24, 134, 286, 20, IDC_CHK_STARTUP);
+
+            HWND hStart = CreateWindowExW(
+                0, L"BUTTON", L"Start Service",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                S(12), S(174), S(152), S(28),
+                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_START)),
+                GetModuleHandleW(nullptr), nullptr
+            );
+            if (hStart) {
+                SetWindowSubclass(hStart, ClassicBtnSubclassProc, 1, 0);
+            }
+
+            HWND hStop = CreateWindowExW(
+                0, L"BUTTON", L"Stop Service",
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                S(172), S(174), S(152), S(28),
+                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_STOP)),
+                GetModuleHandleW(nullptr), nullptr
+            );
+            if (hStop) {
+                SetWindowSubclass(hStop, ClassicBtnSubclassProc, 1, 0);
+            }
+
+            SyncControlsFromConfig(hwnd);
+            ResizeWindowToClient(hwnd, kClientW, kClientH, true);
+            return 0;
+        }
+
+        case WM_COMMAND: {
+            const int id   = LOWORD(wParam);
+            const int code = HIWORD(wParam);
+            if (code != BN_CLICKED) break;
+
+            bool configChanged = false;
+            switch (id) {
+                case IDC_CHK_PREMIERE:
+                    g_cfg.premierePro = (IsDlgButtonChecked(hwnd, IDC_CHK_PREMIERE) == BST_CHECKED);
+                    configChanged = true;
+                    break;
+                case IDC_CHK_AE:
+                    g_cfg.afterEffects = (IsDlgButtonChecked(hwnd, IDC_CHK_AE) == BST_CHECKED);
+                    configChanged = true;
+                    break;
+                case IDC_CHK_ENCODER:
+                    g_cfg.mediaEncoder = (IsDlgButtonChecked(hwnd, IDC_CHK_ENCODER) == BST_CHECKED);
+                    configChanged = true;
+                    break;
+                case IDC_CHK_AUDITION:
+                    g_cfg.audition = (IsDlgButtonChecked(hwnd, IDC_CHK_AUDITION) == BST_CHECKED);
+                    configChanged = true;
+                    break;
+
+                case IDC_CHK_SEPARATOR:
+                    g_cfg.menuBarSeparator = (IsDlgButtonChecked(hwnd, IDC_CHK_SEPARATOR) == BST_CHECKED);
+                    configChanged = true;
+                    break;
+
+                case IDC_CHK_STARTUP: {
+                    const bool want = (IsDlgButtonChecked(hwnd, IDC_CHK_STARTUP) == BST_CHECKED);
+                    if (!SetStartupEnabled(want)) {
+                        CheckDlgButton(hwnd, IDC_CHK_STARTUP, IsStartupEnabled() ? BST_CHECKED : BST_UNCHECKED);
+                    }
+                    break;
+                }
+
+                case IDC_BTN_START:
+                    StartService(hwnd);
+                    return 0;
+
+                case IDC_BTN_STOP:
+                    StopService(hwnd);
+                    return 0;
+
+                case IDCANCEL:
+                    if (g_serviceRunning) {
+                        ShowWindow(hwnd, SW_HIDE);
+                        TrimWorkingSet();
+                    } else {
+                        DestroyWindow(hwnd);
+                    }
+                    return 0;
+            }
+
+            if (configChanged) {
+                df::SaveConfig(g_cfg, g_configPath);
+                if (g_serviceRunning) {
+                    if (!HasAnyAppEnabled()) {
+                        StopService(hwnd);
+                    } else {
+                        SetTimer(hwnd, kTimerScan, kCoalesceScanMs, nullptr);
+                    }
+                } else {
+                    UpdateServiceButtonsUi(hwnd);
+                }
+            }
+            return 0;
+        }
+
+        case WM_TIMER: {
+            if (!g_serviceRunning) return 0;
+            if (wParam == kTimerScan) {
+                KillTimer(hwnd, kTimerScan);
+                ScanAndApplyAll();
+
+                const ULONGLONG now = GetTickCount64();
+                for (auto it = g_pendingMain.begin(); it != g_pendingMain.end();) {
+                    if (!IsWindow(it->first) || (now - it->second >= kPendingMaxWaitMs)) {
+                        it = g_pendingMain.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+                if (!g_pendingMain.empty()) {
+                    SetTimer(hwnd, kTimerScan, kPendingPollMs, nullptr);
+                }
+            } else if (wParam == kTimerAutoSettle) {
+                KillTimer(hwnd, kTimerAutoSettle);
+                if (g_cfg.theme == df::ThemeMode::Auto) {
+                    ScanAndApplyAll();
+                }
+            } else if (wParam == kTimerHousekeeping) {
+                PruneClosedWindows();
+                if (!g_pendingMain.empty()) {
+                    ScanAndApplyAll();
+                } else if (g_cfg.theme == df::ThemeMode::Auto) {
+
+                    HWND hFg = GetForegroundWindow();
+                    if (hFg) {
+                        DWORD fgPid = 0;
+                        GetWindowThreadProcessId(hFg, &fgPid);
+                        if (GetAdobeAppForPid(fgPid) != df::TargetApp::None) {
+                            ScanAndApplyAll();
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(hdc, kUiText);
+            SetBkColor(hdc, kUiBg);
+            return reinterpret_cast<INT_PTR>(g_hbrUiBg);
+        }
+
+        case WM_DRAWITEM: {
+            auto* dis = reinterpret_cast<DRAWITEMSTRUCT*>(lParam);
+            if (dis) {
+                if (dis->CtlID == IDC_BTN_START) {
+                    DrawClassicActionButton(dis, L"Start Service");
+                    return TRUE;
+                }
+                if (dis->CtlID == IDC_BTN_STOP) {
+                    DrawClassicActionButton(dis, L"Stop Service");
+                    return TRUE;
+                }
+            }
+            break;
+        }
+
+        case WM_ERASEBKGND: {
+            HDC hdc = reinterpret_cast<HDC>(wParam);
+            RECT rc = {};
+            GetClientRect(hwnd, &rc);
+            FillRect(hdc, &rc, g_hbrUiBg);
+            return 1;
+        }
+
+        case WM_PAINT: {
+            PAINTSTRUCT ps = {};
+            HDC hdc = BeginPaint(hwnd, &ps);
+            DrawDarkGroupFrame(hdc, L"Applications", 12, 10, 312, 72);
+            DrawDarkGroupFrame(hdc, L"Options",      12, 92, 312, 72);
+            PaintStatusBar(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        case WM_DPICHANGED: {
+            g_dpi = HIWORD(wParam);
+            RecreateUiFonts();
+            LayoutSettingsControls(hwnd);
+            auto* prc = reinterpret_cast<const RECT*>(lParam);
+            if (prc) {
+                SetWindowPos(hwnd, nullptr, prc->left, prc->top,
+                             prc->right - prc->left, prc->bottom - prc->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            InvalidateRect(hwnd, nullptr, TRUE);
+            return 0;
+        }
+
+        case WM_CLOSE:
+
+            if (g_serviceRunning) {
+                ShowWindow(hwnd, SW_HIDE);
+                TrimWorkingSet();
+            } else {
+                DestroyWindow(hwnd);
+            }
+            return 0;
+
+        case WM_DESTROY:
+            KillTimer(hwnd, kTimerScan);
+            KillTimer(hwnd, kTimerAutoSettle);
+            KillTimer(hwnd, kTimerHousekeeping);
+            UninstallWinEventHooks();
+            if (g_hUiFont)     { DeleteObject(g_hUiFont);     g_hUiFont     = nullptr; }
+            if (g_hStatusFont) { DeleteObject(g_hStatusFont); g_hStatusFont = nullptr; }
+            if (g_hbrUiBg)     { DeleteObject(g_hbrUiBg);     g_hbrUiBg     = nullptr; }
+            PostQuitMessage(0);
+            return 0;
+    }
+
+    return DefWindowProcW(hwnd, uMsg, wParam, lParam);
+}
+
+bool HasArg(const wchar_t* cmdLine, const wchar_t* flag) {
+    if (!cmdLine || !flag) return false;
+
+    std::wstring lowerCmd(cmdLine);
+    std::wstring lowerFlag(flag);
+    std::transform(lowerCmd.begin(), lowerCmd.end(), lowerCmd.begin(), towlower);
+    std::transform(lowerFlag.begin(), lowerFlag.end(), lowerFlag.begin(), towlower);
+    return lowerCmd.find(lowerFlag) != std::wstring::npos;
+}
+
+}
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
+    const bool startBackground = HasArg(lpCmdLine, L"--background") || HasArg(lpCmdLine, L"/background");
+    const bool requestStop     = HasArg(lpCmdLine, L"--stop")       || HasArg(lpCmdLine, L"/stop");
+
+    g_msgApply  = RegisterWindowMessageW(df::kMsgApplyName);
+    g_msgShowUi = RegisterWindowMessageW(df::kMsgShowUiName);
+    g_msgStop   = RegisterWindowMessageW(df::kMsgStopName);
+
+    HANDLE hMutex = CreateMutexW(nullptr, TRUE, df::kMutexName);
+    if (!hMutex) {
+        return 1;
+    }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        HWND hExisting = FindWindowW(df::kSettingsClass, nullptr);
+        if (hExisting) {
+            if (requestStop) {
+                PostMessageW(hExisting, g_msgStop, 0, 0);
+            } else if (!startBackground) {
+                DWORD pid = 0;
+                GetWindowThreadProcessId(hExisting, &pid);
+                AllowSetForegroundWindow(pid);
+                PostMessageW(hExisting, g_msgShowUi, 0, 0);
+            }
+        }
+        CloseHandle(hMutex);
+        return 0;
+    }
+
+    if (requestStop) {
+        CloseHandle(hMutex);
+        return 0;
+    }
+
+    g_dllPath = df::GetExecutableDir() + L"\\" + df::kDllName;
+    if (GetFileAttributesW(g_dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        std::wstring errMsg = std::wstring(df::kDllName) + L" was not found in the application folder.";
+        MessageBoxW(
+            nullptr,
+            errMsg.c_str(),
+            df::kAppName,
+            MB_ICONERROR | MB_OK
+        );
+        CloseHandle(hMutex);
+        return 1;
+    }
+
+    g_configPath = df::ResolveConfigPath();
+    df::LoadConfig(g_cfg, g_configPath);
+    df::SaveConfig(g_cfg, g_configPath);
+    SyncStartupPathIfEnabled();
+
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES };
+    InitCommonControlsEx(&icc);
+
+    WNDCLASSEXW wc = {};
+    wc.cbSize        = sizeof(wc);
+    wc.lpfnWndProc   = SettingsWndProc;
+    wc.hInstance     = hInst;
+    wc.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon         = static_cast<HICON>(LoadImageW(
+        hInst, MAKEINTRESOURCEW(df::kAppIconId), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR
+    ));
+    wc.hIconSm       = static_cast<HICON>(LoadImageW(
+        hInst, MAKEINTRESOURCEW(df::kAppIconId), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR
+    ));
+    wc.hbrBackground = CreateSolidBrush(kUiBg);
+    wc.lpszClassName = df::kSettingsClass;
+    if (!RegisterClassExW(&wc)) {
+        CloseHandle(hMutex);
+        return 1;
+    }
+
+    g_hSettingsWnd = CreateWindowExW(
+        0,
+        df::kSettingsClass,
+        df::kAppName,
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        CW_USEDEFAULT, CW_USEDEFAULT, 360, 330,
+        nullptr, nullptr, hInst, nullptr
+    );
+
+    if (!g_hSettingsWnd) {
+        CloseHandle(hMutex);
+        return 1;
+    }
+
+    if (startBackground) {
+
+        if (!HasAnyAppEnabled()) {
+            DestroyWindow(g_hSettingsWnd);
+            CloseHandle(hMutex);
+            return 0;
+        }
+        StartService(g_hSettingsWnd);
+        TrimWorkingSet();
+    } else {
+
+        ShowAndFocusSettings(g_hSettingsWnd);
+    }
+
+    MSG msg = {};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (!IsDialogMessageW(g_hSettingsWnd, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    CloseHandle(hMutex);
+    return 0;
+}
