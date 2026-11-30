@@ -111,12 +111,10 @@ Output files are written to `dist\DarkFrame.exe` and `dist\DarkFrameHook.dll`.
 
 </details>
 
+## Disclaimer
+
+DarkFrame is an unofficial third-party utility and is not affiliated with, endorsed by, or sponsored by Adobe Inc. This repository is maintained as a workaround and will be archived once Adobe adds native Windows dark mode support for title bars, menus, and dialogs.
+
 ## License
 
 MIT License. See [LICENSE](LICENSE).
-
-## Disclaimer
-
-DarkFrame is an unofficial third-party utility and is not affiliated with, endorsed by, or sponsored by Adobe Inc. Adobe, Premiere Pro, After Effects, Media Encoder, and Audition are registered trademarks or trademarks of Adobe in the United States and/or other countries.
-
-DarkFrame is maintained as a workaround until Adobe adds official native Windows dark mode support for title bars, menus, and dialogs across these apps. Once Adobe addresses this officially, this repository will be archived.
