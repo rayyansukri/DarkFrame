@@ -5,7 +5,7 @@
 <h1 align="center">DarkFrame</h1>
 
 <p align="center">
-  Lightweight 64-bit Windows utility that fixes the bright white Win32 title bar, menu bar, right-click menus, dialogs, and tooltips in Adobe video and audio apps.
+  Lightweight Windows utility that makes Premiere Pro, Media Encoder, After Effects, and Audition truly dark on Windows 10/11, without modifying any Adobe files.
 </p>
 
 ## Safe by Design
