@@ -45,7 +45,14 @@ Tested directly on Premiere Pro and Media Encoder (Windows 11 x64). After Effect
 
 To change settings or stop DarkFrame later, simply open `DarkFrame.exe` again. Closing the window while the service is stopped exits DarkFrame completely.
 
-> **Windows SmartScreen note:** DarkFrame is a free open-source tool without a paid signing certificate, so Windows SmartScreen may show a warning the first time you run it. Click **More info -> Run anyway**, or build it yourself from source below.
+### First Launch ("Windows protected your PC")
+
+Because DarkFrame is a free open-source release without a paid signing certificate, Windows Defender SmartScreen will show **"Windows protected your PC"** (`Unknown publisher`) the first time you open `DarkFrame.exe`:
+
+1. Click **More info**.
+2. Click **Run anyway**.
+
+This prompt only appears once. If you prefer, you can also build `DarkFrame.exe` yourself from source (see **Building from Source** below).
 
 ## Advanced & Developer Info (Optional)
 
