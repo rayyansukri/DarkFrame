@@ -66,7 +66,7 @@ Because DarkFrame is a free open-source release without a paid signing certifica
 1. Click **More info**.
 2. Click **Run anyway**.
 
-This prompt only appears once. You can also verify the `SHA256SUMS.txt` checksums on the Releases page (or check the [VirusTotal scan report (v1.0.0)](https://www.virustotal.com/gui/file/8baf51d97d4b03bc9231763d6e8bec024e38553ec17c732d78d8ef60bbba1623)) or build `DarkFrame.exe` yourself from source (see **Building from Source** below).
+This prompt only appears once. You can also check the [VirusTotal scan report (v1.0.1)](https://www.virustotal.com/gui/file/5c60881a350ea869502f21846ddaa461789b0eaff34a4f6b9062e91b187a9601), verify `SHA256SUMS.txt` on the Releases page, or build `DarkFrame.exe` yourself from source (see **Building from Source** below).
 
 ## Advanced & Developer Info (Optional)
 
