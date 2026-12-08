@@ -31,7 +31,7 @@ Tested directly on Premiere Pro and Media Encoder (Windows 11 x64). After Effect
 ## Features
 
 - Darkens Win32 title bars, menu bars, right-click menus, dropdowns, dialogs, tool windows, and tooltips
-- Automatically matches your app's Darkest, Dark, or Light UI brightness
+- Automatically matches your Adobe app's Darkest, Dark, or Light UI brightness (independent of the Windows theme)
 - Optional menu bar separator line (off by default for a flat look)
 - Removes the blank top bar on untitled modal alerts (such as the "Save project" prompt)
 - Runs quietly in the background under 2 MB of RAM with no system tray icon
@@ -45,7 +45,7 @@ Tested directly on Premiere Pro and Media Encoder (Windows 11 x64). After Effect
   <tr>
     <td valign="middle">
       <ol>
-        <li>Go to the <strong>Releases</strong> page and download <code>DarkFrame-v1.0.0-x64-Portable.zip</code>.</li>
+        <li>Go to the <strong>Releases</strong> page and download <code>DarkFrame-v1.0.1-x64-Portable.zip</code>.</li>
         <li>Extract the <code>DarkFrame</code> folder anywhere (keep <code>DarkFrame.exe</code> and <code>DarkFrameHook.dll</code> together).</li>
         <li>Double-click <code>DarkFrame.exe</code>.</li>
         <li>Check the applications you use and click <strong>Start Service</strong>.</li>
@@ -66,11 +66,23 @@ Because DarkFrame is a free open-source release without a paid signing certifica
 1. Click **More info**.
 2. Click **Run anyway**.
 
-This prompt only appears once. You can also check the [VirusTotal scan report (v1.0.0)](https://www.virustotal.com/gui/file/8baf51d97d4b03bc9231763d6e8bec024e38553ec17c732d78d8ef60bbba1623) or build `DarkFrame.exe` yourself from source (see **Building from Source** below).
+This prompt only appears once. You can also verify the `SHA256SUMS.txt` checksums on the Releases page (or check the [VirusTotal scan report (v1.0.0)](https://www.virustotal.com/gui/file/8baf51d97d4b03bc9231763d6e8bec024e38553ec17c732d78d8ef60bbba1623)) or build `DarkFrame.exe` yourself from source (see **Building from Source** below).
 
 ## Advanced & Developer Info (Optional)
 
 You do not need any of the options below for normal daily use.
+
+<details>
+<summary>How It Works</summary>
+
+DarkFrame does not patch or modify any Adobe binaries on disk. When the service is running, it attaches a lightweight Win32 hook DLL (`DarkFrameHook.dll`) to supported Adobe processes at runtime:
+
+- **Automatic theme matching:** In `Auto` mode (default), DarkFrame detects each Adobe app's own UI brightness (*Darkest*, *Dark*, or *Light*) rather than the Windows system theme, since Adobe apps manage their appearance independently of Windows.
+- **Native Win32 dark mode:** It enables Windows' built-in dark mode APIs (`uxtheme` and DWM) for the process and subclasses standard Win32 elements (menu bars, context menus, scroll arrows, dialogs, and tooltips) so they render dark consistently.
+- **Shared across Adobe apps:** Premiere Pro, Media Encoder, After Effects, and Audition all share Adobe's DVA Win32 window architecture, so the same hook logic covers all four without per-app UI patches.
+- **Fully reversible:** Clicking **Stop Service** cleanly unhooks and restores the default Windows look immediately.
+
+</details>
 
 <details>
 <summary>Configuration (config.ini)</summary>

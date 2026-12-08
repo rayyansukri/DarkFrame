@@ -23,11 +23,13 @@ enum CtrlId : int {
 constexpr UINT_PTR kTimerScan         = 1;
 constexpr UINT_PTR kTimerHousekeeping = 2;
 constexpr UINT_PTR kTimerAutoSettle   = 3;
+constexpr UINT_PTR kTimerThemeWatch   = 4;
 
 constexpr DWORD kPendingPollMs     = 50;
 constexpr DWORD kPendingMaxWaitMs  = 8000;
 constexpr DWORD kCoalesceScanMs    = 35;
-constexpr DWORD kAutoSettleMs      = 350;
+constexpr DWORD kAutoSettleMs      = 60;
+constexpr DWORD kThemeWatchMs      = 100;
 constexpr DWORD kHousekeepMs       = 3000;
 
 constexpr COLORREF kUiBg           = df::colors::kDarkest;
@@ -62,11 +64,13 @@ UINT          g_msgApply  = 0;
 UINT          g_msgShowUi = 0;
 UINT          g_msgStop   = 0;
 
-HWINEVENTHOOK g_hEvCreate = nullptr;
-HWINEVENTHOOK g_hEvShow   = nullptr;
-HWINEVENTHOOK g_hEvHide   = nullptr;
-HWINEVENTHOOK g_hEvName   = nullptr;
-HWINEVENTHOOK g_hEvFg     = nullptr;
+HWINEVENTHOOK g_hEvCreate     = nullptr;
+HWINEVENTHOOK g_hEvShow       = nullptr;
+HWINEVENTHOOK g_hEvHide       = nullptr;
+HWINEVENTHOOK g_hEvName       = nullptr;
+HWINEVENTHOOK g_hEvFg         = nullptr;
+HWINEVENTHOOK g_hEvCaptureEnd = nullptr;
+bool          g_themeWatchActive = false;
 
 std::unordered_map<DWORD, df::TargetApp> g_pidCache;
 std::unordered_map<HWND, PatchedInfo>     g_patchedMain;
@@ -531,6 +535,65 @@ void ScanAndApplyAll() {
     }
 }
 
+bool IsAdobeForeground() {
+    HWND hFg = GetForegroundWindow();
+    if (!hFg) return false;
+    DWORD fgPid = 0;
+    GetWindowThreadProcessId(hFg, &fgPid);
+    const df::TargetApp app = GetAdobeAppForPid(fgPid);
+    return (app != df::TargetApp::None && g_cfg.IsAppEnabled(app));
+}
+
+void EnsureThemeWatchRunning() {
+    if (!g_serviceRunning || !g_hSettingsWnd) return;
+    if (g_cfg.theme != df::ThemeMode::Auto || g_patchedMain.empty()) return;
+    if (!g_themeWatchActive) {
+        SetTimer(g_hSettingsWnd, kTimerThemeWatch, kThemeWatchMs, nullptr);
+        g_themeWatchActive = true;
+    }
+}
+
+void StopThemeWatch() {
+    if (g_themeWatchActive) {
+        if (g_hSettingsWnd) KillTimer(g_hSettingsWnd, kTimerThemeWatch);
+        g_themeWatchActive = false;
+    }
+}
+
+void CheckAutoThemeChanges() {
+    if (!g_serviceRunning || g_cfg.theme != df::ThemeMode::Auto || g_patchedMain.empty()) return;
+
+    for (auto& kv : g_patchedMain) {
+        HWND hwndMain = kv.first;
+        PatchedInfo& info = kv.second;
+        if (!IsWindow(hwndMain) || !g_cfg.IsAppEnabled(info.app)) continue;
+
+        const df::ThemeMode targetMode = SampleAdobeTheme(hwndMain, info.pid, info.lastAutoMode);
+        info.lastAutoMode = targetMode;
+
+        if (info.appliedMode != targetMode) {
+            ApplyDirectDwmTitleBar(hwndMain, targetMode);
+            if (SendThemeToMainWindow(hwndMain, targetMode)) {
+                info.appliedMode = targetMode;
+                info.appliedSep  = g_cfg.menuBarSeparator;
+            }
+
+            for (auto& akv : g_patchedAux) {
+                if (akv.second.pid != info.pid || !IsWindow(akv.first)) continue;
+                if (akv.second.appliedMode != targetMode) {
+                    ApplyDirectDwmTitleBar(akv.first, targetMode);
+                    if (GetPropW(akv.first, df::kPropStrippedCaption) != nullptr) {
+                        COLORREF borderClr = (targetMode == df::ThemeMode::Light) ? df::colors::kSilver : df::colors::kBorder;
+                        DwmSetWindowAttribute(akv.first, DWMWA_BORDER_COLOR, &borderClr, sizeof(borderClr));
+                    }
+                    akv.second.appliedMode  = targetMode;
+                    akv.second.lastAutoMode = targetMode;
+                }
+            }
+        }
+    }
+}
+
 void PruneClosedWindows() {
     for (auto it = g_patchedMain.begin(); it != g_patchedMain.end();) {
         it = IsWindow(it->first) ? ++it : g_patchedMain.erase(it);
@@ -559,6 +622,17 @@ void CALLBACK WinEventProc(
     GetWindowThreadProcessId(hwnd, &pid);
     const df::TargetApp app = GetAdobeAppForPid(pid);
     if (app == df::TargetApp::None) return;
+
+    if (event == EVENT_SYSTEM_CAPTUREEND) {
+        if (g_cfg.theme == df::ThemeMode::Auto && g_cfg.IsAppEnabled(app) && !g_patchedMain.empty()) {
+            CheckAutoThemeChanges();
+            if (g_hSettingsWnd) {
+                SetTimer(g_hSettingsWnd, kTimerAutoSettle, kAutoSettleMs, nullptr);
+            }
+            EnsureThemeWatchRunning();
+        }
+        return;
+    }
 
     if ((event == EVENT_OBJECT_CREATE || event == EVENT_OBJECT_SHOW || event == EVENT_SYSTEM_FOREGROUND)
         && g_cfg.IsAppEnabled(app)) {
@@ -620,26 +694,32 @@ void CALLBACK WinEventProc(
         SetTimer(g_hSettingsWnd, kTimerScan, kCoalesceScanMs, nullptr);
         if (g_cfg.theme == df::ThemeMode::Auto &&
             (event == EVENT_SYSTEM_FOREGROUND || event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_SHOW)) {
+            if ((event == EVENT_SYSTEM_FOREGROUND || event == EVENT_OBJECT_HIDE) && !g_patchedMain.empty()) {
+                CheckAutoThemeChanges();
+            }
             SetTimer(g_hSettingsWnd, kTimerAutoSettle, kAutoSettleMs, nullptr);
+            EnsureThemeWatchRunning();
         }
     }
 }
 
 void InstallWinEventHooks() {
     const DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-    g_hEvCreate = SetWinEventHook(EVENT_OBJECT_CREATE,     EVENT_OBJECT_CREATE,     nullptr, WinEventProc, 0, 0, flags);
-    g_hEvShow   = SetWinEventHook(EVENT_OBJECT_SHOW,       EVENT_OBJECT_SHOW,       nullptr, WinEventProc, 0, 0, flags);
-    g_hEvHide   = SetWinEventHook(EVENT_OBJECT_HIDE,       EVENT_OBJECT_HIDE,       nullptr, WinEventProc, 0, 0, flags);
-    g_hEvName   = SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, nullptr, WinEventProc, 0, 0, flags);
-    g_hEvFg     = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, WinEventProc, 0, 0, flags);
+    g_hEvCreate     = SetWinEventHook(EVENT_OBJECT_CREATE,     EVENT_OBJECT_CREATE,     nullptr, WinEventProc, 0, 0, flags);
+    g_hEvShow       = SetWinEventHook(EVENT_OBJECT_SHOW,       EVENT_OBJECT_SHOW,       nullptr, WinEventProc, 0, 0, flags);
+    g_hEvHide       = SetWinEventHook(EVENT_OBJECT_HIDE,       EVENT_OBJECT_HIDE,       nullptr, WinEventProc, 0, 0, flags);
+    g_hEvName       = SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, nullptr, WinEventProc, 0, 0, flags);
+    g_hEvFg         = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, WinEventProc, 0, 0, flags);
+    g_hEvCaptureEnd = SetWinEventHook(EVENT_SYSTEM_CAPTUREEND, EVENT_SYSTEM_CAPTUREEND, nullptr, WinEventProc, 0, 0, flags);
 }
 
 void UninstallWinEventHooks() {
-    if (g_hEvCreate) { UnhookWinEvent(g_hEvCreate); g_hEvCreate = nullptr; }
-    if (g_hEvShow)   { UnhookWinEvent(g_hEvShow);   g_hEvShow   = nullptr; }
-    if (g_hEvHide)   { UnhookWinEvent(g_hEvHide);   g_hEvHide   = nullptr; }
-    if (g_hEvName)   { UnhookWinEvent(g_hEvName);   g_hEvName   = nullptr; }
-    if (g_hEvFg)     { UnhookWinEvent(g_hEvFg);     g_hEvFg     = nullptr; }
+    if (g_hEvCreate)     { UnhookWinEvent(g_hEvCreate);     g_hEvCreate     = nullptr; }
+    if (g_hEvShow)       { UnhookWinEvent(g_hEvShow);       g_hEvShow       = nullptr; }
+    if (g_hEvHide)       { UnhookWinEvent(g_hEvHide);       g_hEvHide       = nullptr; }
+    if (g_hEvName)       { UnhookWinEvent(g_hEvName);       g_hEvName       = nullptr; }
+    if (g_hEvFg)         { UnhookWinEvent(g_hEvFg);         g_hEvFg         = nullptr; }
+    if (g_hEvCaptureEnd) { UnhookWinEvent(g_hEvCaptureEnd); g_hEvCaptureEnd = nullptr; }
 }
 
 void RestoreAllPatchedWindows() {
@@ -684,6 +764,9 @@ void StartService(HWND hwnd) {
     g_serviceRunning = true;
     InstallWinEventHooks();
     ScanAndApplyAll();
+    if (IsAdobeForeground()) {
+        EnsureThemeWatchRunning();
+    }
     SetTimer(hwnd, kTimerHousekeeping, kHousekeepMs, nullptr);
     UpdateServiceButtonsUi(hwnd);
 }
@@ -693,6 +776,7 @@ void StopService(HWND hwnd) {
     g_serviceRunning = false;
     KillTimer(hwnd, kTimerScan);
     KillTimer(hwnd, kTimerAutoSettle);
+    StopThemeWatch();
     KillTimer(hwnd, kTimerHousekeeping);
     UninstallWinEventHooks();
     RestoreAllPatchedWindows();
@@ -1161,22 +1245,25 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPa
             } else if (wParam == kTimerAutoSettle) {
                 KillTimer(hwnd, kTimerAutoSettle);
                 if (g_cfg.theme == df::ThemeMode::Auto) {
-                    ScanAndApplyAll();
+                    if (!g_patchedMain.empty()) {
+                        CheckAutoThemeChanges();
+                    } else {
+                        ScanAndApplyAll();
+                    }
+                }
+            } else if (wParam == kTimerThemeWatch) {
+                if (g_cfg.theme != df::ThemeMode::Auto || g_patchedMain.empty() || !IsAdobeForeground()) {
+                    StopThemeWatch();
+                } else {
+                    CheckAutoThemeChanges();
                 }
             } else if (wParam == kTimerHousekeeping) {
                 PruneClosedWindows();
                 if (!g_pendingMain.empty()) {
                     ScanAndApplyAll();
-                } else if (g_cfg.theme == df::ThemeMode::Auto) {
-
-                    HWND hFg = GetForegroundWindow();
-                    if (hFg) {
-                        DWORD fgPid = 0;
-                        GetWindowThreadProcessId(hFg, &fgPid);
-                        if (GetAdobeAppForPid(fgPid) != df::TargetApp::None) {
-                            ScanAndApplyAll();
-                        }
-                    }
+                } else if (g_cfg.theme == df::ThemeMode::Auto && IsAdobeForeground()) {
+                    CheckAutoThemeChanges();
+                    EnsureThemeWatchRunning();
                 }
             }
             return 0;

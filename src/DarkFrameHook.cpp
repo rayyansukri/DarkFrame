@@ -1,6 +1,8 @@
 #include "Shared.h"
 #include <commctrl.h>
 #include <uxtheme.h>
+#include <cstdint>
+#include <cstdlib>
 #include <unordered_map>
 
 #ifndef WM_UAHDRAWMENU
@@ -9,6 +11,10 @@
 
 #ifndef WM_UAHDRAWMENUITEM
 #define WM_UAHDRAWMENUITEM 0x0092
+#endif
+
+#ifndef MN_SELECTITEM
+#define MN_SELECTITEM      0x01E5
 #endif
 
 namespace {
@@ -313,6 +319,264 @@ void DrawMenuBottomLine(HWND hwnd) {
     ReleaseDC(hwnd, hdc);
 }
 
+inline uint32_t ColorRefToBgra(COLORREF c) {
+    return (static_cast<uint32_t>(GetRValue(c)) << 16) |
+           (static_cast<uint32_t>(GetGValue(c)) << 8)  |
+           static_cast<uint32_t>(GetBValue(c));
+}
+
+inline COLORREF BgraToColorRef(uint32_t p) {
+    return RGB((p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF);
+}
+
+inline bool IsNearColor(COLORREF a, COLORREF b, int tol) {
+    return std::abs(static_cast<int>(GetRValue(a)) - static_cast<int>(GetRValue(b))) <= tol &&
+           std::abs(static_cast<int>(GetGValue(a)) - static_cast<int>(GetGValue(b))) <= tol &&
+           std::abs(static_cast<int>(GetBValue(a)) - static_cast<int>(GetBValue(b))) <= tol;
+}
+
+inline int ColorLuminance(COLORREF c) {
+    return (static_cast<int>(GetRValue(c)) +
+            static_cast<int>(GetGValue(c)) +
+            static_cast<int>(GetBValue(c))) / 3;
+}
+
+void PatchScrollStrip(
+    HDC hdc, int winW, int stripY, int stripH,
+    int ncLeft, int ncRight, bool isTop,
+    bool isDark, const df::ThemePalette& pal
+) {
+    if (winW <= ncLeft + ncRight + 4 || stripH <= 4) return;
+
+    const COLORREF sysMenuBg   = GetSysColor(COLOR_MENU);
+    const COLORREF sysHiLight  = GetSysColor(COLOR_3DHILIGHT);
+    const COLORREF sysMenuText = GetSysColor(COLOR_MENUTEXT);
+
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth       = winW;
+    bmi.bmiHeader.biHeight      = -stripH;
+    bmi.bmiHeader.biPlanes      = 1;
+    bmi.bmiHeader.biBitCount    = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* pBits = nullptr;
+    HDC memDC = CreateCompatibleDC(hdc);
+    if (!memDC) return;
+
+    HBITMAP hBmp = CreateDIBSection(memDC, &bmi, DIB_RGB_COLORS, &pBits, nullptr, 0);
+    if (!hBmp || !pBits) {
+        if (hBmp) DeleteObject(hBmp);
+        DeleteDC(memDC);
+        return;
+    }
+
+    HGDIOBJ hOldBmp = SelectObject(memDC, hBmp);
+    const BOOL copied = BitBlt(memDC, 0, 0, winW, stripH, hdc, 0, stripY, SRCCOPY);
+    if (!copied) {
+        SelectObject(memDC, hOldBmp);
+        DeleteObject(hBmp);
+        DeleteDC(memDC);
+        return;
+    }
+
+    auto* px = static_cast<uint32_t*>(pBits);
+    const int borderY = isTop ? 0 : (stripH - 1);
+    const int scanY0  = isTop ? 1 : 0;
+    const int scanY1  = isTop ? stripH : (stripH - 1);
+    const int sampleY = scanY0 + (scanY1 - scanY0) / 2;
+
+    COLORREF stripBg = pal.popupBg;
+    bool sampledStripBg = false;
+    bool allMatchedSysMenu = true;
+    const int sampleXs[3] = {
+        winW / 2,
+        winW - ncRight - 4,
+        ncLeft + 4,
+    };
+    for (int sx : sampleXs) {
+        if (sx <= 0 || sx >= winW - 1) continue;
+        const COLORREF c = BgraToColorRef(px[sampleY * winW + sx]);
+        if (!IsNearColor(c, sysMenuBg, 4)) {
+            allMatchedSysMenu = false;
+            const int lum = ColorLuminance(c);
+            if ((isDark && lum < 120) || (!isDark && lum > 150)) {
+                stripBg = c;
+                sampledStripBg = true;
+                break;
+            }
+        }
+    }
+
+    if (!sampledStripBg && !isDark && allMatchedSysMenu) {
+        SelectObject(memDC, hOldBmp);
+        DeleteObject(hBmp);
+        DeleteDC(memDC);
+        return;
+    }
+
+    if (IsNearColor(stripBg, sysMenuBg, 4)) {
+        SelectObject(memDC, hOldBmp);
+        DeleteObject(hBmp);
+        DeleteDC(memDC);
+        return;
+    }
+
+    int boxX0 = winW;
+    int boxX1 = -1;
+    int boxY0 = stripH;
+    int boxY1 = -1;
+    int matchCount = 0;
+
+    for (int y = scanY0; y < scanY1; ++y) {
+        const uint32_t* row = px + y * winW;
+        for (int x = 1; x < winW - 1; ++x) {
+            const COLORREF c = BgraToColorRef(row[x]);
+            if (IsNearColor(c, sysMenuBg, 4)) {
+                if (x < boxX0) boxX0 = x;
+                if (x > boxX1) boxX1 = x;
+                if (y < boxY0) boxY0 = y;
+                if (y > boxY1) boxY1 = y;
+                ++matchCount;
+            }
+        }
+    }
+
+    if (matchCount < 16 || (boxX1 - boxX0) < 4 || (boxY1 - boxY0) < 4) {
+        SelectObject(memDC, hOldBmp);
+        DeleteObject(hBmp);
+        DeleteDC(memDC);
+        return;
+    }
+
+    const uint32_t bgBgra       = ColorRefToBgra(stripBg);
+    const uint32_t enabledBgra  = ColorRefToBgra(pal.menuText);
+    const uint32_t disabledBgra = ColorRefToBgra(isDark ? RGB(109, 109, 109) : RGB(160, 160, 160));
+
+    for (int y = boxY0; y <= boxY1; ++y) {
+        uint32_t* row = px + y * winW;
+        for (int x = boxX0; x <= boxX1; ++x) {
+            const COLORREF c = BgraToColorRef(row[x]);
+            const uint32_t alpha = row[x] & 0xFF000000u;
+            if (IsNearColor(c, sysMenuBg, 6) || IsNearColor(c, sysHiLight, 6)) {
+                row[x] = alpha | bgBgra;
+            } else if (isDark) {
+                const int lum = ColorLuminance(c);
+                if (IsNearColor(c, sysMenuText, 40) || lum < 80) {
+                    row[x] = alpha | enabledBgra;
+                } else {
+                    row[x] = alpha | disabledBgra;
+                }
+            } else {
+                if (IsNearColor(c, sysMenuText, 40)) {
+                    row[x] = alpha | enabledBgra;
+                }
+            }
+        }
+    }
+
+    int blitY0 = boxY0;
+    int blitY1 = boxY1;
+
+    bool hasBorderClr = false;
+    COLORREF borderClr = pal.borderLine;
+    const int borderXs[5] = {
+        winW / 2,
+        boxX1 + 6,
+        boxX0 - 6,
+        winW - ncRight - 8,
+        ncLeft + 8,
+    };
+    for (int bx : borderXs) {
+        if (bx < ncLeft + 4 || bx >= winW - ncRight - 4) continue;
+        if (bx >= boxX0 && bx <= boxX1) continue;
+        const COLORREF c = BgraToColorRef(px[borderY * winW + bx]);
+        if (!IsNearColor(c, sysMenuBg, 4)) {
+            borderClr = c;
+            hasBorderClr = true;
+            break;
+        }
+    }
+
+    if (hasBorderClr) {
+        const uint32_t borderBgra = ColorRefToBgra(borderClr);
+        uint32_t* borderRow = px + borderY * winW;
+        bool healedBorder = false;
+        for (int x = boxX0; x <= boxX1; ++x) {
+            const COLORREF c = BgraToColorRef(borderRow[x]);
+            if (IsNearColor(c, sysMenuBg, 6) || IsNearColor(c, sysHiLight, 6)) {
+                borderRow[x] = (borderRow[x] & 0xFF000000u) | borderBgra;
+                healedBorder = true;
+            }
+        }
+        if (healedBorder) {
+            if (borderY < blitY0) blitY0 = borderY;
+            if (borderY > blitY1) blitY1 = borderY;
+        }
+    }
+
+    BitBlt(
+        hdc,
+        boxX0,
+        stripY + blitY0,
+        boxX1 - boxX0 + 1,
+        blitY1 - blitY0 + 1,
+        memDC,
+        boxX0,
+        blitY0,
+        SRCCOPY
+    );
+
+    SelectObject(memDC, hOldBmp);
+    DeleteObject(hBmp);
+    DeleteDC(memDC);
+}
+
+void PatchPopupScrollArrows(HWND hwnd, HDC targetHdc) {
+    if (!IsWindow(hwnd)) return;
+
+    df::ThemeMode mode = df::ThemeMode::Restore;
+    df::ThemePalette pal = {};
+    EnterCriticalSection(&g_cs);
+    mode = g_activeTheme;
+    pal  = g_palette;
+    LeaveCriticalSection(&g_cs);
+
+    if (mode == df::ThemeMode::Restore) return;
+
+    RECT rcWin = {};
+    RECT rcCli = {};
+    if (!GetWindowRect(hwnd, &rcWin) || !GetClientRect(hwnd, &rcCli)) return;
+
+    POINT cliOrg = { 0, 0 };
+    if (!ClientToScreen(hwnd, &cliOrg)) return;
+
+    const int winW     = rcWin.right - rcWin.left;
+    const int winH     = rcWin.bottom - rcWin.top;
+    const int ncLeft   = cliOrg.x - rcWin.left;
+    const int ncTop    = cliOrg.y - rcWin.top;
+    const int ncRight  = rcWin.right - (cliOrg.x + rcCli.right);
+    const int ncBottom = rcWin.bottom - (cliOrg.y + rcCli.bottom);
+
+    const bool hasTopStrip = (ncTop > ncLeft + 4 && ncTop < winH);
+    const bool hasBotStrip = (ncBottom > ncLeft + 4 && ncBottom < winH);
+    if (!hasTopStrip && !hasBotStrip) return;
+
+    HDC hdc = targetHdc ? targetHdc : GetWindowDC(hwnd);
+    if (!hdc) return;
+
+    if (hasTopStrip) {
+        PatchScrollStrip(hdc, winW, 0, ncTop, ncLeft, ncRight, true, pal.useDarkDwm, pal);
+    }
+    if (hasBotStrip) {
+        PatchScrollStrip(hdc, winW, winH - ncBottom, ncBottom, ncLeft, ncRight, false, pal.useDarkDwm, pal);
+    }
+
+    if (!targetHdc) {
+        ReleaseDC(hwnd, hdc);
+    }
+}
+
 LRESULT CALLBACK PopupMenuSubclassProc(
     HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
     UINT_PTR uIdSubclass, DWORD_PTR
@@ -329,6 +593,26 @@ LRESULT CALLBACK PopupMenuSubclassProc(
             return 1;
         }
         LeaveCriticalSection(&g_cs);
+    } else if (uMsg == WM_PRINT) {
+        LRESULT lr = DefSubclassProc(hwnd, uMsg, wParam, lParam);
+        if ((lParam & PRF_NONCLIENT) != 0 && wParam != 0) {
+            PatchPopupScrollArrows(hwnd, reinterpret_cast<HDC>(wParam));
+        }
+        return lr;
+    } else if (uMsg == WM_NCPAINT || uMsg == WM_PAINT || uMsg == WM_TIMER ||
+               uMsg == WM_MOUSEWHEEL || uMsg == WM_KEYDOWN || uMsg == MN_SELECTITEM) {
+        LRESULT lr = DefSubclassProc(hwnd, uMsg, wParam, lParam);
+        PatchPopupScrollArrows(hwnd, nullptr);
+        return lr;
+    } else if (uMsg == WM_MOUSEMOVE || uMsg == WM_LBUTTONDOWN) {
+        LRESULT lr = DefSubclassProc(hwnd, uMsg, wParam, lParam);
+        RECT rcCli = {};
+        GetClientRect(hwnd, &rcCli);
+        const int y = static_cast<short>(HIWORD(lParam));
+        if (y < 0 || y >= rcCli.bottom) {
+            PatchPopupScrollArrows(hwnd, nullptr);
+        }
+        return lr;
     } else if (uMsg == WM_NCDESTROY) {
         RemoveWindowSubclass(hwnd, PopupMenuSubclassProc, uIdSubclass);
     }
@@ -382,10 +666,14 @@ LRESULT CALLBACK CbtHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
             if (GetClassNameW(hwnd, cls, 64) > 0) {
                 if (wcscmp(cls, L"#32768") == 0) {
                     isSpecial = true;
-                    if (g_palette.useDarkDwm) {
-                        if (g_pAllowDarkModeForWindow) g_pAllowDarkModeForWindow(hwnd, TRUE);
-                        SetWindowSubclass(hwnd, PopupMenuSubclassProc, kPopupSubclassId, 0);
+                    bool useDark = false;
+                    EnterCriticalSection(&g_cs);
+                    useDark = g_palette.useDarkDwm;
+                    LeaveCriticalSection(&g_cs);
+                    if (g_pAllowDarkModeForWindow) {
+                        g_pAllowDarkModeForWindow(hwnd, useDark ? TRUE : FALSE);
                     }
+                    SetWindowSubclass(hwnd, PopupMenuSubclassProc, kPopupSubclassId, 0);
                 } else if (_wcsicmp(cls, L"tooltips_class32") == 0) {
                     isSpecial = true;
                     ApplyTooltipTheme(hwnd, g_activeTheme);
