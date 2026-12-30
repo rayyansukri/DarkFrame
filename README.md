@@ -9,6 +9,10 @@
   This small Windows app matches them to your dark theme without touching Adobe's files or your projects.
 </p>
 
+<p align="center">
+  <a href="https://github.com/rayyansukri/DarkFrame/releases/latest/download/DarkFrame-v2.0-x64-Portable.zip"><strong>Download DarkFrame</strong></a>
+</p>
+
 <table width="100%">
   <tr>
     <th width="50%">Before</th>
@@ -37,7 +41,7 @@
       <ol>
         <li>Download <code>DarkFrame-v2.0-x64-Portable.zip</code> from the <a href="https://github.com/rayyansukri/DarkFrame/releases/latest">Releases</a> page.</li>
         <li>Extract the <code>DarkFrame</code> folder anywhere and open <code>DarkFrame.exe</code>.</li>
-        <li>Check the apps you use and click <strong>Start Service</strong>.</li>
+        <li>Check the apps you use and <strong>Start automatically with Windows</strong>, then click <strong>Start Service</strong>.</li>
         <li>Close the window. DarkFrame keeps running in the background.</li>
       </ol>
       <p>Open <code>DarkFrame.exe</code> again to change settings or stop it.</p>
