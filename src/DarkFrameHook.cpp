@@ -73,8 +73,10 @@ std::unordered_map<ATOM, HWND>      g_classSampleHwnds;
 
 HHOOK  g_hCbtHook    = nullptr;
 HHOOK  g_hCwpRetHook = nullptr;
+HMODULE g_hSelfModule = nullptr;
 HWND   g_hwndMain    = nullptr;
 HWND   g_themeBar = nullptr;
+bool   g_borrowingStyle = false;
 DWORD  g_hookTid     = 0;
 UINT   g_msgApply    = 0;
 UINT   g_msgPreload  = 0;
@@ -82,14 +84,10 @@ UINT   g_msgPreload  = 0;
 using fnAllowDarkModeForWindow = BOOL(WINAPI*)(HWND, BOOL);
 using fnSetPreferredAppMode    = int(WINAPI*)(int);
 using fnFlushMenuThemes        = void(WINAPI*)();
-using fnGetDpiForWindow        = UINT(WINAPI*)(HWND);
-using fnSpiForDpi              = BOOL(WINAPI*)(UINT, UINT, PVOID, UINT, UINT);
 
 fnAllowDarkModeForWindow g_pAllowDarkModeForWindow = nullptr;
 fnSetPreferredAppMode    g_pSetPreferredAppMode    = nullptr;
 fnFlushMenuThemes        g_pFlushMenuThemes        = nullptr;
-fnGetDpiForWindow        g_pGetDpiForWindow        = nullptr;
-fnSpiForDpi              g_pSpiForDpi              = nullptr;
 bool                     g_apisResolved            = false;
 
 void ResolveDynamicApis() {
@@ -97,25 +95,16 @@ void ResolveDynamicApis() {
     g_apisResolved = true;
 
     HMODULE hUx = GetModuleHandleW(L"uxtheme.dll");
-    if (!hUx) {
-        hUx = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    }
     if (hUx) {
         g_pAllowDarkModeForWindow = df::LoadProc<fnAllowDarkModeForWindow>(hUx, MAKEINTRESOURCEA(133));
         g_pSetPreferredAppMode    = df::LoadProc<fnSetPreferredAppMode>(hUx, MAKEINTRESOURCEA(135));
         g_pFlushMenuThemes        = df::LoadProc<fnFlushMenuThemes>(hUx, MAKEINTRESOURCEA(136));
     }
-
-    HMODULE hUser = GetModuleHandleW(L"user32.dll");
-    if (hUser) {
-        g_pGetDpiForWindow = df::LoadProc<fnGetDpiForWindow>(hUser, "GetDpiForWindow");
-        g_pSpiForDpi       = df::LoadProc<fnSpiForDpi>(hUser, "SystemParametersInfoForDpi");
-    }
 }
 
 UINT QueryWindowDpi(HWND hwnd) {
-    if (g_pGetDpiForWindow && hwnd) {
-        UINT dpi = g_pGetDpiForWindow(hwnd);
+    if (hwnd) {
+        UINT dpi = GetDpiForWindow(hwnd);
         if (dpi > 0) return dpi;
     }
     HDC hdc = GetDC(nullptr);
@@ -230,10 +219,7 @@ void RefreshMenuFontLocked(UINT dpi) {
 
     NONCLIENTMETRICSW ncm = {};
     ncm.cbSize = sizeof(ncm);
-    BOOL ok = FALSE;
-    if (g_pSpiForDpi) {
-        ok = g_pSpiForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi);
-    }
+    BOOL ok = SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0, dpi);
     if (!ok) {
         ok = SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
     }
@@ -1118,6 +1104,40 @@ void PaintBarsNow() {
     }
 }
 
+// On the Home screen the bars are all that is left of the main window's own content.
+bool OnlyBarsVisible(HWND hwndMain) {
+    if (hwndMain != g_hwndMain) return false;
+    bool anyBar = false;
+    for (HWND child = GetWindow(hwndMain, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(child)) continue;
+        RECT pos = {};
+        if (!IsDroverPanel(child) || !IsFullWidthBar(child, &pos)) return false;
+        anyBar = true;
+    }
+    return anyBar;
+}
+
+// The main window paints straight over its children, after PaintBarsNow has coloured them.
+// On the Home screen that leaves the status strip black below the page, so clip the
+// children out while it paints. The app does not need to hear about the borrowed style.
+LRESULT PaintMainAroundBars(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if ((style & WS_CLIPCHILDREN) != 0 || !OnlyBarsVisible(hwnd)) return DefSubclassProc(hwnd, uMsg, wParam, lParam);
+
+    g_borrowingStyle = true;
+    SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_CLIPCHILDREN);
+    g_borrowingStyle = false;
+
+    const LRESULT lr = DefSubclassProc(hwnd, uMsg, wParam, lParam);
+
+    if (IsWindow(hwnd)) {
+        g_borrowingStyle = true;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, GetWindowLongPtrW(hwnd, GWL_STYLE) & ~static_cast<LONG_PTR>(WS_CLIPCHILDREN));
+        g_borrowingStyle = false;
+    }
+    return lr;
+}
+
 void ApplyDetectedTheme(df::ThemeMode detected);
 
 // Attached to the surfaces themselves instead of a message hook, which plugins loaded
@@ -1316,6 +1336,14 @@ LRESULT CALLBACK DarkMenuSubclassProc(
     }
 
     switch (uMsg) {
+        case WM_PAINT:
+            return PaintMainAroundBars(hwnd, uMsg, wParam, lParam);
+
+        case WM_STYLECHANGING:
+        case WM_STYLECHANGED:
+            if (g_borrowingStyle) return 0;
+            break;
+
         case WM_UAHDRAWMENU:
             PaintMenuBar(hwnd, lParam);
             return 0;
@@ -1369,9 +1397,6 @@ LRESULT CALLBACK DarkMenuSubclassProc(
     return DefSubclassProc(hwnd, uMsg, wParam, lParam);
 }
 
-}
-
-extern "C" __declspec(dllexport)
 LRESULT CALLBACK HookProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (g_msgApply == 0) {
         g_msgApply = RegisterWindowMessageW(df::kMsgApplyName);
@@ -1407,9 +1432,22 @@ LRESULT CALLBACK HookProc(int nCode, WPARAM wParam, LPARAM lParam) {
     return CallNextHookEx(nullptr, nCode, wParam, lParam);
 }
 
+}
+
+extern "C" __declspec(dllexport)
+HHOOK AttachWindowHook(DWORD threadId) {
+    return g_hSelfModule ? SetWindowsHookExW(WH_CALLWNDPROC, HookProc, g_hSelfModule, threadId) : nullptr;
+}
+
+extern "C" __declspec(dllexport)
+void DetachWindowHook(HHOOK hHook) {
+    if (hHook) UnhookWindowsHookEx(hHook);
+}
+
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
     switch (reason) {
         case DLL_PROCESS_ATTACH:
+            g_hSelfModule = hModule;
             DisableThreadLibraryCalls(hModule);
             InitializeCriticalSection(&g_cs);
             g_csInit = true;

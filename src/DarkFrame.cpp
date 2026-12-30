@@ -6,6 +6,11 @@
 #include <unordered_map>
 #include <vector>
 
+extern "C" {
+__declspec(dllimport) HHOOK AttachWindowHook(DWORD threadId);
+__declspec(dllimport) void  DetachWindowHook(HHOOK hHook);
+}
+
 namespace {
 
 enum CtrlId : int {
@@ -69,14 +74,12 @@ struct PatchedInfo {
 struct PreloadInfo {
     HWND      hwnd  = nullptr;
     DWORD     tid   = 0;
-    HMODULE   hDll  = nullptr;
     HHOOK     hHook = nullptr;
     ULONGLONG since = 0;
     bool      done  = false;
 };
 
 HWND          g_hSettingsWnd = nullptr;
-std::wstring  g_dllPath;
 std::wstring  g_configPath;
 df::AppConfig g_cfg;
 
@@ -114,25 +117,13 @@ HWND   g_hoveredBtn     = nullptr;
 RECT   g_rcVersion      = {};
 bool   g_versionHover   = false;
 
-using fnGetDpiForWindow          = UINT(WINAPI*)(HWND);
-using fnAdjustWindowRectExForDpi = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
-fnGetDpiForWindow          g_pGetDpiForWindow          = nullptr;
-fnAdjustWindowRectExForDpi g_pAdjustWindowRectExForDpi = nullptr;
-
 int S(int px) {
     return MulDiv(px, static_cast<int>(g_dpi), 96);
 }
 
 UINT QueryDpi(HWND hwnd) {
-    if (!g_pGetDpiForWindow) {
-        HMODULE hUser = GetModuleHandleW(L"user32.dll");
-        if (hUser) {
-            g_pGetDpiForWindow          = df::LoadProc<fnGetDpiForWindow>(hUser, "GetDpiForWindow");
-            g_pAdjustWindowRectExForDpi = df::LoadProc<fnAdjustWindowRectExForDpi>(hUser, "AdjustWindowRectExForDpi");
-        }
-    }
-    if (g_pGetDpiForWindow && hwnd) {
-        UINT d = g_pGetDpiForWindow(hwnd);
+    if (hwnd) {
+        UINT d = GetDpiForWindow(hwnd);
         if (d > 0) return d;
     }
     HDC hdc = GetDC(nullptr);
@@ -447,32 +438,24 @@ bool SendThemeToMainWindow(HWND hwnd, df::ThemeMode mode) {
 
     if (mode == df::ThemeMode::Restore) return true;
 
-    HMODULE hDll = LoadLibraryW(g_dllPath.c_str());
-    if (!hDll) return false;
-
     bool ok = false;
-    auto hookProc = df::LoadProc<HOOKPROC>(hDll, "HookProc");
-    if (hookProc) {
-        DWORD threadId = GetWindowThreadProcessId(hwnd, nullptr);
-        HHOOK hHook = SetWindowsHookExW(WH_CALLWNDPROC, hookProc, hDll, threadId);
-        if (hHook) {
-            DWORD_PTR res = 0;
-            SendMessageTimeoutW(
-                hwnd, g_msgApply, static_cast<WPARAM>(mode), flags,
-                SMTO_ABORTIFHUNG, 3000, &res
-            );
-            UnhookWindowsHookEx(hHook);
-            ok = (GetPropW(hwnd, df::kPropPatched) != nullptr);
-        }
+    DWORD threadId = GetWindowThreadProcessId(hwnd, nullptr);
+    HHOOK hHook = AttachWindowHook(threadId);
+    if (hHook) {
+        DWORD_PTR res = 0;
+        SendMessageTimeoutW(
+            hwnd, g_msgApply, static_cast<WPARAM>(mode), flags,
+            SMTO_ABORTIFHUNG, 3000, &res
+        );
+        DetachWindowHook(hHook);
+        ok = (GetPropW(hwnd, df::kPropPatched) != nullptr);
     }
 
-    FreeLibrary(hDll);
     return ok;
 }
 
 void ReleasePreloadHook(PreloadInfo& p) {
-    if (p.hHook) { UnhookWindowsHookEx(p.hHook); p.hHook = nullptr; }
-    if (p.hDll)  { FreeLibrary(p.hDll);          p.hDll  = nullptr; }
+    if (p.hHook) { DetachWindowHook(p.hHook); p.hHook = nullptr; }
 }
 
 // Loads the hook DLL while the app is still showing its splash screen. The message is
@@ -484,11 +467,7 @@ void BeginPreload(HWND hwnd, DWORD pid, df::TargetApp app) {
     p.hwnd  = hwnd;
     p.tid   = GetWindowThreadProcessId(hwnd, nullptr);
     p.since = GetTickCount64();
-    p.hDll  = LoadLibraryW(g_dllPath.c_str());
-    if (!p.hDll) return;
-    if (auto hookProc = df::LoadProc<HOOKPROC>(p.hDll, "HookProc")) {
-        p.hHook = SetWindowsHookExW(WH_CALLWNDPROC, hookProc, p.hDll, p.tid);
-    }
+    p.hHook = AttachWindowHook(p.tid);
     const LPARAM flags = ApplyFlags();
     if (!p.hHook || !SendNotifyMessageW(hwnd, g_msgPreload, static_cast<WPARAM>(LastKnownTheme(app)), flags)) {
         ReleasePreloadHook(p);
@@ -529,17 +508,13 @@ BOOL CALLBACK FindThreadWindowProc(HWND hwnd, LPARAM lParam) {
 void RestorePreloadedThread(const PreloadInfo& p) {
     HWND hwnd = nullptr;
     EnumThreadWindows(p.tid, FindThreadWindowProc, reinterpret_cast<LPARAM>(&hwnd));
-    HMODULE hDll = hwnd ? LoadLibraryW(g_dllPath.c_str()) : nullptr;
-    if (!hDll) return;
-    if (auto hookProc = df::LoadProc<HOOKPROC>(hDll, "HookProc")) {
-        if (HHOOK hHook = SetWindowsHookExW(WH_CALLWNDPROC, hookProc, hDll, p.tid)) {
-            DWORD_PTR res = 0;
-            SendMessageTimeoutW(hwnd, g_msgApply, static_cast<WPARAM>(df::ThemeMode::Restore), 0,
-                                SMTO_ABORTIFHUNG, 2000, &res);
-            UnhookWindowsHookEx(hHook);
-        }
+    if (!hwnd) return;
+    if (HHOOK hHook = AttachWindowHook(p.tid)) {
+        DWORD_PTR res = 0;
+        SendMessageTimeoutW(hwnd, g_msgApply, static_cast<WPARAM>(df::ThemeMode::Restore), 0,
+                            SMTO_ABORTIFHUNG, 2000, &res);
+        DetachWindowHook(hHook);
     }
-    FreeLibrary(hDll);
 }
 
 bool HasPatchedMainForPid(DWORD pid) {
@@ -1049,9 +1024,7 @@ void ResizeWindowToClient(HWND hwnd, int clientW, int clientH, bool centerOnScre
     RECT rc = { 0, 0, S(clientW), S(clientH) };
     const DWORD style   = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
     const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
-    if (g_pAdjustWindowRectExForDpi) {
-        g_pAdjustWindowRectExForDpi(&rc, style, FALSE, exStyle, g_dpi);
-    } else {
+    if (!AdjustWindowRectExForDpi(&rc, style, FALSE, exStyle, g_dpi)) {
         AdjustWindowRectEx(&rc, style, FALSE, exStyle);
     }
 
@@ -1650,15 +1623,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
         return 0;
     }
 
-    g_dllPath = df::GetExecutableDir() + L"\\" + df::kDllName;
-    if (GetFileAttributesW(g_dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        std::wstring errMsg = std::wstring(df::kDllName) + L" was not found in the application folder.";
-        MessageBoxW(
-            nullptr,
-            errMsg.c_str(),
-            df::kAppName,
-            MB_ICONERROR | MB_OK
-        );
+    // The DLL is delay-loaded, so a missing file can be explained here instead of by Windows.
+    const std::wstring dllPath = df::GetExecutableDir() + L"\\" + df::kDllName;
+    if (GetFileAttributesW(dllPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        const std::wstring errMsg = std::wstring(df::kDllName) + L" was not found in the application folder.";
+        MessageBoxW(nullptr, errMsg.c_str(), df::kAppName, MB_ICONERROR | MB_OK);
         CloseHandle(hMutex);
         return 1;
     }
