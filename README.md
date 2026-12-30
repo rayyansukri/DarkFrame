@@ -84,7 +84,7 @@ Because DarkFrame is a free open-source release without a paid signing certifica
 1. Click **More info**.
 2. Click **Run anyway**.
 
-This prompt only appears once. You can also check the [VirusTotal scan report (v2.0)](https://www.virustotal.com/gui/file/2a6d4505abcf138197ed9dde0beb7fef851178a80dd2fab7bf98f82bb3ab8275), verify `SHA256SUMS.txt` on the Releases page, or build `DarkFrame.exe` yourself from source (see **Building from Source** below).
+This prompt only appears once. You can also check the [VirusTotal scan report (v2.0)](https://www.virustotal.com/gui/file/1ec2c6807ad2836a45d3f2f06aa2c04e3479ba5ec1dda5793a8cc60ae7ba8619), verify `SHA256SUMS.txt` on the Releases page, or build `DarkFrame.exe` yourself from source (see **Building from Source** below).
 
 ## Advanced & Developer Info (Optional)
 
@@ -131,13 +131,13 @@ Valid values: `Auto`, `Darkest`, `Dark`, `Light`.
 
 Only needed if you want to compile DarkFrame yourself instead of downloading the prebuilt `.zip`.
 
-Requires Windows 10/11 (x64) and MSYS2 UCRT64 (`g++` and `windres` in `PATH`):
+Requires Windows 10/11 (x64) and Visual Studio 2022 or later, or its free Build Tools, with **Desktop development with C++**:
 
 ```bat
 build.bat
 ```
 
-Output files are written to `dist\DarkFrame.exe` and `dist\DarkFrameHook.dll`.
+Output files are written to `dist\DarkFrame.exe` and `dist\DarkFrameHook.dll`. The build is reproducible: the same source and compiler version always produce identical files.
 
 </details>
 

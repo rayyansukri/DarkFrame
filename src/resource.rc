@@ -20,6 +20,7 @@ BEGIN
             VALUE "FileDescription",  "DarkFrame - Native Dark UI Utility"
             VALUE "FileVersion",      "2.0.0.0"
             VALUE "InternalName",     "DarkFrame"
+            VALUE "LegalCopyright",   "MIT License - github.com/rayyansukri/DarkFrame"
             VALUE "OriginalFilename", "DarkFrame.exe"
             VALUE "ProductName",      "DarkFrame"
             VALUE "ProductVersion",   "2.0.0.0"
