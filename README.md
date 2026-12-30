@@ -49,7 +49,7 @@
 
 ### "Windows protected your PC"
 
-DarkFrame doesn't have a paid signing certificate, so Windows shows this warning the first time you open it. Click **More info**, then **Run anyway**. You can check the [VirusTotal report](https://www.virustotal.com/gui/file/1ec2c6807ad2836a45d3f2f06aa2c04e3479ba5ec1dda5793a8cc60ae7ba8619) first or build it from source.
+DarkFrame doesn't have a paid signing certificate, so Windows shows this warning the first time you open it. Click **More info**, then **Run anyway**. You can check the [VirusTotal report](https://www.virustotal.com/gui/file/ad100628940745069ae53e006d9e472847692f7d24d9f1f1184d5abd8ec6fae1) first or build it from source.
 
 ## Supported Apps
 
