@@ -49,6 +49,7 @@ struct UAHDRAWMENUITEM {
 
 constexpr UINT_PTR kMainSubclassId  = 0xDF01;
 constexpr UINT_PTR kPopupSubclassId = 0xDF02;
+constexpr UINT_PTR kThemeSubclassId = 0xDF03;
 constexpr int      kBorderHeight    = 2;
 
 CRITICAL_SECTION g_cs;
@@ -57,6 +58,7 @@ bool             g_csInit = false;
 df::ThemeMode    g_activeTheme   = df::ThemeMode::Darkest;
 df::ThemePalette g_palette       = df::GetPalette(df::ThemeMode::Darkest);
 bool              g_showSeparator = false;
+bool              g_autoTheme     = false;
 
 HBRUSH g_hbrBg      = nullptr;
 HBRUSH g_hbrHover   = nullptr;
@@ -71,7 +73,11 @@ std::unordered_map<ATOM, HWND>      g_classSampleHwnds;
 
 HHOOK  g_hCbtHook    = nullptr;
 HHOOK  g_hCwpRetHook = nullptr;
+HWND   g_hwndMain    = nullptr;
+HWND   g_themeBar = nullptr;
+DWORD  g_hookTid     = 0;
 UINT   g_msgApply    = 0;
+UINT   g_msgPreload  = 0;
 
 using fnAllowDarkModeForWindow = BOOL(WINAPI*)(HWND, BOOL);
 using fnSetPreferredAppMode    = int(WINAPI*)(int);
@@ -128,10 +134,17 @@ bool IsAdobeDroverClass(const wchar_t* cls) {
             _wcsnicmp(cls, L"AE_", 3) == 0);
 }
 
-void ApplyClassBrushToWindowLocked(HWND hwnd) {
+// The main window's class name differs per app and version ("Premiere Pro", "Adobe Media
+// Encoder 2027"), but it is always the top-level window that owns the menu bar.
+bool IsAdobeAppWindow(HWND hwnd, const wchar_t* cls) {
+    if (IsAdobeDroverClass(cls)) return true;
+    return (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_CHILD) == 0 && GetMenu(hwnd) != nullptr;
+}
+
+void ApplyClassBrushToWindowLocked(HWND hwnd, bool ownsMenu = false) {
     if (!IsWindow(hwnd) || !g_hbrClassBg) return;
     wchar_t cls[64] = {};
-    if (GetClassNameW(hwnd, cls, 64) <= 0 || !IsAdobeDroverClass(cls)) return;
+    if (GetClassNameW(hwnd, cls, 64) <= 0 || (!ownsMenu && !IsAdobeAppWindow(hwnd, cls))) return;
 
     ATOM atom = static_cast<ATOM>(GetClassWord(hwnd, GCW_ATOM));
     if (atom == 0) return;
@@ -348,6 +361,13 @@ void PatchScrollStrip(
 ) {
     if (winW <= ncLeft + ncRight + 4 || stripH <= 4) return;
 
+    // While scrolling, Windows draws an arrow box taller than the strip, so it spills
+    // into the item area. Capture that side as well.
+    const int spill = stripH;
+    const int capY  = isTop ? stripY : (stripY - spill);
+    const int capH  = stripH + spill;
+    const int strip0 = isTop ? 0 : spill;
+
     const COLORREF sysMenuBg   = GetSysColor(COLOR_MENU);
     const COLORREF sysHiLight  = GetSysColor(COLOR_3DHILIGHT);
     const COLORREF sysMenuText = GetSysColor(COLOR_MENUTEXT);
@@ -355,7 +375,7 @@ void PatchScrollStrip(
     BITMAPINFO bmi = {};
     bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
     bmi.bmiHeader.biWidth       = winW;
-    bmi.bmiHeader.biHeight      = -stripH;
+    bmi.bmiHeader.biHeight      = -capH;
     bmi.bmiHeader.biPlanes      = 1;
     bmi.bmiHeader.biBitCount    = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
@@ -372,7 +392,7 @@ void PatchScrollStrip(
     }
 
     HGDIOBJ hOldBmp = SelectObject(memDC, hBmp);
-    const BOOL copied = BitBlt(memDC, 0, 0, winW, stripH, hdc, 0, stripY, SRCCOPY);
+    const BOOL copied = BitBlt(memDC, 0, 0, winW, capH, hdc, 0, capY, SRCCOPY);
     if (!copied) {
         SelectObject(memDC, hOldBmp);
         DeleteObject(hBmp);
@@ -381,9 +401,9 @@ void PatchScrollStrip(
     }
 
     auto* px = static_cast<uint32_t*>(pBits);
-    const int borderY = isTop ? 0 : (stripH - 1);
-    const int scanY0  = isTop ? 1 : 0;
-    const int scanY1  = isTop ? stripH : (stripH - 1);
+    const int borderY = isTop ? 0 : (capH - 1);
+    const int scanY0  = isTop ? 1 : strip0;
+    const int scanY1  = isTop ? stripH : (capH - 1);
     const int sampleY = scanY0 + (scanY1 - scanY0) / 2;
 
     COLORREF stripBg = pal.popupBg;
@@ -424,7 +444,7 @@ void PatchScrollStrip(
 
     int boxX0 = winW;
     int boxX1 = -1;
-    int boxY0 = stripH;
+    int boxY0 = capH;
     int boxY1 = -1;
     int matchCount = 0;
 
@@ -478,6 +498,25 @@ void PatchScrollStrip(
     int blitY0 = boxY0;
     int blitY1 = boxY1;
 
+    const int spillStep = isTop ? 1 : -1;
+    for (int y = isTop ? stripH : (strip0 - 1); y >= 0 && y < capH; y += spillStep) {
+        uint32_t* row = px + y * winW;
+        int light = 0;
+        for (int x = boxX0; x <= boxX1; ++x) {
+            const COLORREF c = BgraToColorRef(row[x]);
+            if (IsNearColor(c, sysMenuBg, 6) || IsNearColor(c, sysHiLight, 6)) ++light;
+        }
+        if (light * 2 < boxX1 - boxX0 + 1) break;
+        for (int x = boxX0; x <= boxX1; ++x) {
+            const COLORREF c = BgraToColorRef(row[x]);
+            if (IsNearColor(c, sysMenuBg, 6) || IsNearColor(c, sysHiLight, 6)) {
+                row[x] = (row[x] & 0xFF000000u) | bgBgra;
+            }
+        }
+        if (y < blitY0) blitY0 = y;
+        if (y > blitY1) blitY1 = y;
+    }
+
     bool hasBorderClr = false;
     COLORREF borderClr = pal.borderLine;
     const int borderXs[5] = {
@@ -518,7 +557,7 @@ void PatchScrollStrip(
     BitBlt(
         hdc,
         boxX0,
-        stripY + blitY0,
+        capY + blitY0,
         boxX1 - boxX0 + 1,
         blitY1 - blitY0 + 1,
         memDC,
@@ -682,7 +721,8 @@ LRESULT CALLBACK CbtHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
 
             if (!isSpecial && pCreate && pCreate->lpcs) {
                 EnterCriticalSection(&g_cs);
-                ApplyClassBrushToWindowLocked(hwnd);
+                const CREATESTRUCTW* cs = pCreate->lpcs;
+                ApplyClassBrushToWindowLocked(hwnd, (cs->style & WS_CHILD) == 0 && cs->hMenu != nullptr);
                 LeaveCriticalSection(&g_cs);
             }
         } else if (nCode == HCBT_ACTIVATE) {
@@ -697,6 +737,214 @@ LRESULT CALLBACK CbtHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
         }
     }
     return CallNextHookEx(g_hCbtHook, nCode, wParam, lParam);
+}
+
+void PaintMenuBar(HWND hwnd, LPARAM lParam) {
+    auto* pUDM = reinterpret_cast<UAHMENU*>(lParam);
+    MENUBARINFO mbi = {};
+    mbi.cbSize = sizeof(mbi);
+    if (GetMenuBarInfo(hwnd, OBJID_MENU, 0, &mbi)) {
+        RECT rcWindow = {};
+        GetWindowRect(hwnd, &rcWindow);
+
+        RECT rc = mbi.rcBar;
+        OffsetRect(&rc, -rcWindow.left, -rcWindow.top);
+        rc.top -= 1;
+
+        EnterCriticalSection(&g_cs);
+        if (g_hbrBg) FillRect(pUDM->hdc, &rc, g_hbrBg);
+        LeaveCriticalSection(&g_cs);
+    }
+}
+
+void PaintMenuItem(HWND hwnd, LPARAM lParam) {
+    auto* pUDMI = reinterpret_cast<UAHDRAWMENUITEM*>(lParam);
+
+    wchar_t text[256] = {};
+    MENUITEMINFOW mii = {};
+    mii.cbSize     = sizeof(mii);
+    mii.fMask      = MIIM_STRING;
+    mii.dwTypeData = text;
+    mii.cch        = 256;
+    GetMenuItemInfoW(pUDMI->um.hmenu, pUDMI->umi.iPosition, TRUE, &mii);
+
+    const UINT state      = pUDMI->dis.itemState;
+    const bool isHot      = (state & (ODS_HOTLIGHT | ODS_SELECTED)) != 0;
+    const bool isDisabled = (state & (ODS_DISABLED | ODS_GRAYED | ODS_INACTIVE)) != 0;
+
+    RECT rcItem = pUDMI->dis.rcItem;
+    RECT rcClient = {};
+    GetClientRect(hwnd, &rcClient);
+    MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&rcClient), 2);
+    RECT rcWindow = {};
+    GetWindowRect(hwnd, &rcWindow);
+    const int borderTop = (rcClient.top - rcWindow.top) - ComputeMenuBorderHeight(hwnd);
+
+    DWORD flags = DT_CENTER | DT_SINGLELINE | DT_VCENTER;
+    if (state & ODS_NOACCEL) flags |= DT_HIDEPREFIX;
+
+    EnterCriticalSection(&g_cs);
+    RECT rcFill = rcItem;
+    if (g_showSeparator && borderTop > rcFill.top && borderTop < rcFill.bottom) {
+        rcFill.bottom = borderTop;
+    }
+
+    HBRUSH   hbrItem   = isHot ? g_hbrHover : g_hbrBg;
+    HFONT    hFont     = g_hFont;
+    COLORREF textColor = isDisabled
+        ? g_palette.menuTextDim
+        : (isHot ? g_palette.menuTextHover : g_palette.menuText);
+
+    if (hbrItem) FillRect(pUDMI->um.hdc, &rcFill, hbrItem);
+
+    HFONT    hOldFont   = hFont ? static_cast<HFONT>(SelectObject(pUDMI->um.hdc, hFont)) : nullptr;
+    int      oldBkMode  = SetBkMode(pUDMI->um.hdc, TRANSPARENT);
+    COLORREF oldTextClr = SetTextColor(pUDMI->um.hdc, textColor);
+
+    DrawTextW(pUDMI->um.hdc, text, -1, &rcFill, flags);
+
+    if (g_showSeparator && g_hbrBorder && borderTop > rcItem.top && rcItem.bottom > borderTop) {
+        RECT rcSep = { rcItem.left, borderTop, rcItem.right, rcItem.bottom };
+        FillRect(pUDMI->um.hdc, &rcSep, g_hbrBorder);
+    }
+
+    SetTextColor(pUDMI->um.hdc, oldTextClr);
+    SetBkMode(pUDMI->um.hdc, oldBkMode);
+    if (hOldFont) SelectObject(pUDMI->um.hdc, hOldFont);
+    LeaveCriticalSection(&g_cs);
+}
+
+LRESULT CALLBACK ThemeSourceSubclassProc(
+    HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
+    UINT_PTR uIdSubclass, DWORD_PTR
+);
+void TrackThemeSources(const CWPRETSTRUCT* ret);
+
+// Adobe's own dialogs (Preferences, Keyboard Shortcuts, alerts) are standard dialog
+// windows hosting a DroverLord panel. Plain system dialogs have no such child.
+bool IsAdobeHostedDialog(HWND hwnd, const wchar_t* cls) {
+    return wcscmp(cls, L"#32770") == 0 &&
+           FindWindowExW(hwnd, nullptr, L"DroverLord - Window Class", nullptr) != nullptr;
+}
+
+// Adobe shows these windows before it has painted them, and DWM presents the
+// unpainted surface as solid white.
+bool NeedsFlashGuard(HWND hwnd) {
+    const LONG_PTR style   = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((style & WS_CHILD) != 0 || (exStyle & WS_EX_LAYERED) != 0) return false;
+    if ((style & WS_CAPTION) != WS_CAPTION && GetPropW(hwnd, df::kPropStrippedCaption) == nullptr) return false;
+    wchar_t cls[64] = {};
+    if (GetClassNameW(hwnd, cls, 64) <= 0) return false;
+    return IsAdobeAppWindow(hwnd, cls) || wcscmp(cls, L"#32770") == 0;
+}
+
+void SetCloaked(HWND hwnd, bool cloaked) {
+    BOOL value = cloaked ? TRUE : FALSE;
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &value, sizeof(value));
+}
+
+void FillWindowBackground(HWND hwnd) {
+    // DCX_CACHE without DCX_CLIPCHILDREN also covers child windows, which share this surface.
+    HDC hdc = GetDCEx(hwnd, nullptr, DCX_CACHE);
+    if (!hdc) return;
+    RECT rc = {};
+    GetClientRect(hwnd, &rc);
+    EnterCriticalSection(&g_cs);
+    if (g_hbrBg) FillRect(hdc, &rc, g_hbrBg);
+    LeaveCriticalSection(&g_cs);
+    ReleaseDC(hwnd, hdc);
+}
+
+// Covers the menu bar until the main window is subclassed. The app replaces its window
+// procedure right after creation, which would discard a subclass installed this early.
+void PaintUnpatchedMenu(const CWPRETSTRUCT* ret) {
+    switch (ret->message) {
+        case WM_UAHDRAWMENU:
+        case WM_UAHDRAWMENUITEM:
+        case WM_NCPAINT:
+        case WM_NCACTIVATE:
+            break;
+        default:
+            return;
+    }
+    wchar_t cls[64] = {};
+    if (GetPropW(ret->hwnd, df::kPropPatched) != nullptr ||
+        GetClassNameW(ret->hwnd, cls, 64) <= 0 || !IsAdobeAppWindow(ret->hwnd, cls) ||
+        (GetWindowLongPtrW(ret->hwnd, GWL_STYLE) & WS_CHILD) != 0 ||
+        GetMenu(ret->hwnd) == nullptr) {
+        return;
+    }
+    if (ret->message == WM_UAHDRAWMENU) {
+        PaintMenuBar(ret->hwnd, ret->lParam);
+    } else if (ret->message == WM_UAHDRAWMENUITEM) {
+        EnterCriticalSection(&g_cs);
+        RefreshMenuFontLocked(QueryWindowDpi(ret->hwnd));
+        LeaveCriticalSection(&g_cs);
+        PaintMenuItem(ret->hwnd, ret->lParam);
+    } else {
+        DrawMenuBottomLine(ret->hwnd);
+    }
+}
+
+// Showing a window sends WINDOWPOSCHANGING, NCPAINT, ERASEBKGND, WINDOWPOSCHANGED
+// synchronously. Keep it cloaked across that sequence and fill it at NCPAINT, so the
+// first frame DWM presents is already themed and the app's own erase still wins.
+void GuardFirstFrame(const CWPRETSTRUCT* ret) {
+    if (ret->message == WM_SHOWWINDOW) {
+        // Stripping the empty caption after the alert is visible exposes unpainted edges.
+        if (ret->wParam != 0 && !IsWindowVisible(ret->hwnd)) {
+            df::TryStripBlankAlertCaption(ret->hwnd, g_activeTheme);
+        }
+    } else if (ret->message == WM_WINDOWPOSCHANGING) {
+        auto* wp = reinterpret_cast<const WINDOWPOS*>(ret->lParam);
+        const bool firstShow = wp && (wp->flags & SWP_SHOWWINDOW) != 0 && !IsWindowVisible(ret->hwnd);
+        // Maximizing a main window that is still starting up copies its old, unpainted
+        // frame into the client area.
+        const bool startupResize = wp && (wp->flags & SWP_NOSIZE) == 0 && IsWindowVisible(ret->hwnd) &&
+                                   GetPropW(ret->hwnd, df::kPropPatched) == nullptr &&
+                                   (GetWindowLongPtrW(ret->hwnd, GWL_STYLE) & WS_CHILD) == 0 &&
+                                   GetMenu(ret->hwnd) != nullptr;
+        if ((firstShow || startupResize) && NeedsFlashGuard(ret->hwnd)) {
+            // Some apps attach their menu only after creating the window.
+            EnterCriticalSection(&g_cs);
+            ApplyClassBrushToWindowLocked(ret->hwnd);
+            LeaveCriticalSection(&g_cs);
+
+            wchar_t cls[64] = {};
+            GetClassNameW(ret->hwnd, cls, 64);
+            if (g_autoTheme && IsAdobeHostedDialog(ret->hwnd, cls)) {
+                SetWindowSubclass(FindWindowExW(ret->hwnd, nullptr, L"DroverLord - Window Class", nullptr),
+                                  ThemeSourceSubclassProc, kThemeSubclassId, 0);
+            }
+            if (SetPropW(ret->hwnd, df::kPropCloaked, reinterpret_cast<HANDLE>(1))) {
+                SetCloaked(ret->hwnd, true);
+            }
+        }
+    } else if (ret->message == WM_NCPAINT) {
+        if (GetPropW(ret->hwnd, df::kPropCloaked) != nullptr) {
+            FillWindowBackground(ret->hwnd);
+        }
+    } else if (ret->message == WM_WINDOWPOSCHANGED) {
+        if (RemovePropW(ret->hwnd, df::kPropCloaked) != nullptr) {
+            wchar_t cls[64] = {};
+            GetClassNameW(ret->hwnd, cls, 64);
+            if (GetMenu(ret->hwnd) != nullptr || IsAdobeHostedDialog(ret->hwnd, cls)) {
+                // Maximizing on creation leaves a copy of the menu bar inside the client
+                // area, and a dialog's default erase has just painted it light.
+                FillWindowBackground(ret->hwnd);
+                RedrawWindow(ret->hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+            } else if (wcscmp(cls, L"#32770") == 0) {
+                // Standard controls erase themselves white first; let them finish while hidden.
+                RedrawWindow(ret->hwnd, nullptr, nullptr,
+                             RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            }
+            // Uncloaking takes effect at once, but drawing reaches DWM with the next frame.
+            GdiFlush();
+            DwmFlush();
+            SetCloaked(ret->hwnd, false);
+        }
+    }
 }
 
 LRESULT CALLBACK CallWndRetHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
@@ -722,12 +970,147 @@ LRESULT CALLBACK CallWndRetHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 }
             }
         }
+        if (ret && ret->hwnd) {
+            s_inCwpRet = true;
+            GuardFirstFrame(ret);
+            PaintUnpatchedMenu(ret);
+            TrackThemeSources(ret);
+            s_inCwpRet = false;
+        }
     }
     return CallNextHookEx(g_hCwpRetHook, nCode, wParam, lParam);
 }
 
+// The background colours Adobe's UI uses for each of its colour themes.
+df::ThemeMode ClassifyAdobeBackground(COLORREF c) {
+    if (IsNearColor(c, RGB(29, 29, 29), 2))    return df::ThemeMode::Darkest;
+    if (IsNearColor(c, RGB(50, 50, 50), 2))    return df::ThemeMode::Dark;
+    if (IsNearColor(c, RGB(248, 248, 248), 2)) return df::ThemeMode::Light;
+    return df::ThemeMode::Auto;
+}
+
+// A thin bar spanning the whole main window: the header or toolbar, or the status strip.
+bool IsFullWidthBar(HWND hwnd, RECT* pos) {
+    if (GetAncestor(hwnd, GA_ROOT) != g_hwndMain) return false;
+    RECT rc = {};
+    RECT rcMain = {};
+    GetClientRect(hwnd, &rc);
+    GetClientRect(g_hwndMain, &rcMain);
+    if (rc.bottom < 8 || rc.bottom > MulDiv(60, static_cast<int>(QueryWindowDpi(hwnd)), 96)) return false;
+    if (rc.right < rcMain.right - 8) return false;
+    MapWindowPoints(hwnd, g_hwndMain, reinterpret_cast<POINT*>(&rc), 2);
+    *pos = rc;
+    return true;
+}
+
+bool IsStatusStrip(HWND hwnd) {
+    RECT pos = {};
+    RECT rcMain = {};
+    GetClientRect(g_hwndMain, &rcMain);
+    return IsFullWidthBar(hwnd, &pos) && pos.bottom >= rcMain.bottom - 4;
+}
+
+// Not every app has a status strip, so the header serves as a second choice.
+bool IsHeaderBar(HWND hwnd) {
+    RECT pos = {};
+    return IsFullWidthBar(hwnd, &pos) && pos.top <= 8;
+}
+
+bool IsDroverPanel(HWND hwnd) {
+    wchar_t cls[64] = {};
+    return GetClassNameW(hwnd, cls, 64) > 0 && _wcsnicmp(cls, L"DroverLord", 10) == 0;
+}
+
+// These surfaces carry the plain theme background: the status strip (or header) of the
+// main window, and the panel of an Adobe dialog such as Preferences.
+df::ThemeMode ReadThemeFrom(HWND hwnd) {
+    RECT rc = {};
+    if (!IsWindowVisible(hwnd) || !GetClientRect(hwnd, &rc) || rc.right < 16 || rc.bottom < 8) {
+        return df::ThemeMode::Auto;
+    }
+    // The window's own surface, so whatever covers it on screen does not matter.
+    HDC hdc = GetDC(hwnd);
+    if (!hdc) return df::ThemeMode::Auto;
+    const COLORREF a = GetPixel(hdc, 2, 2);
+    const COLORREF b = GetPixel(hdc, rc.right - 3, rc.bottom - 3);
+    ReleaseDC(hwnd, hdc);
+    if (a == CLR_INVALID || a != b) return df::ThemeMode::Auto;
+    return ClassifyAdobeBackground(a);
+}
+
+struct ThemeBars {
+    HWND strip  = nullptr;
+    HWND header = nullptr;
+};
+
+BOOL CALLBACK FindThemeBarsProc(HWND hwnd, LPARAM lParam) {
+    auto* bars = reinterpret_cast<ThemeBars*>(lParam);
+    // Each bar is a pair of nested windows; only the inner one is painted.
+    if (IsDroverPanel(hwnd) && GetWindow(hwnd, GW_CHILD) == nullptr) {
+        if (!bars->strip && IsStatusStrip(hwnd))       bars->strip  = hwnd;
+        else if (!bars->header && IsHeaderBar(hwnd))   bars->header = hwnd;
+    }
+    return TRUE;
+}
+
+// Adobe repaints its panels one after another and reaches the header last, a quarter of a
+// second in. Paint the bars that touch the frame first, so they change together with it.
+void PaintBarsNow() {
+    if (!g_hwndMain) return;
+    for (HWND child = GetWindow(g_hwndMain, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        RECT pos = {};
+        if (IsWindowVisible(child) && IsDroverPanel(child) && IsFullWidthBar(child, &pos)) {
+            RedrawWindow(child, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+        }
+    }
+}
+
+void ApplyDetectedTheme(df::ThemeMode detected);
+
+// Attached to the surfaces themselves instead of a message hook, which plugins loaded
+// into the app can cut off. Adobe repaints both as soon as its theme changes.
+LRESULT CALLBACK ThemeSourceSubclassProc(
+    HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
+    UINT_PTR uIdSubclass, DWORD_PTR
+) {
+    if (uMsg == WM_PAINT) {
+        LRESULT lr = DefSubclassProc(hwnd, uMsg, wParam, lParam);
+        if (g_autoTheme) ApplyDetectedTheme(ReadThemeFrom(hwnd));
+        return lr;
+    }
+    if (uMsg == WM_NCDESTROY) {
+        RemoveWindowSubclass(hwnd, ThemeSourceSubclassProc, uIdSubclass);
+        if (hwnd == g_themeBar) {
+            g_themeBar = nullptr;
+            if (g_hwndMain) RemovePropW(g_hwndMain, df::kPropDetectedTheme);
+        }
+    }
+    return DefSubclassProc(hwnd, uMsg, wParam, lParam);
+}
+
+void WatchThemeBar(HWND hwnd) {
+    if (g_themeBar) RemoveWindowSubclass(g_themeBar, ThemeSourceSubclassProc, kThemeSubclassId);
+    g_themeBar = SetWindowSubclass(hwnd, ThemeSourceSubclassProc, kThemeSubclassId, 0) ? hwnd : nullptr;
+}
+
+// The bars are rebuilt when a project opens, so pick it up again as it is laid out.
+void TrackThemeSources(const CWPRETSTRUCT* ret) {
+    if (!g_autoTheme || !g_hwndMain || ret->hwnd == g_themeBar) return;
+    if (ret->message != WM_WINDOWPOSCHANGED && ret->message != WM_SHOWWINDOW) return;
+    if ((GetWindowLongPtrW(ret->hwnd, GWL_STYLE) & WS_CHILD) == 0) return;
+    if (!IsDroverPanel(ret->hwnd) || GetWindow(ret->hwnd, GW_CHILD) != nullptr) return;
+    if (!IsStatusStrip(ret->hwnd) && (g_themeBar != nullptr || !IsHeaderBar(ret->hwnd))) return;
+    WatchThemeBar(ret->hwnd);
+}
+
+void RemoveCbtHook();
+
 void EnsureCbtHookInstalled() {
     const DWORD tid = GetCurrentThreadId();
+    if (g_hookTid != tid) {
+        RemoveCbtHook();
+        g_hookTid = tid;
+    }
     if (!g_hCbtHook) {
         g_hCbtHook = SetWindowsHookExW(WH_CBT, CbtHookProc, nullptr, tid);
     }
@@ -745,6 +1128,7 @@ void RemoveCbtHook() {
         UnhookWindowsHookEx(g_hCbtHook);
         g_hCbtHook = nullptr;
     }
+    g_hookTid = 0;
 }
 
 LRESULT CALLBACK DarkMenuSubclassProc(
@@ -752,8 +1136,27 @@ LRESULT CALLBACK DarkMenuSubclassProc(
     UINT_PTR uIdSubclass, DWORD_PTR
 );
 
-void ApplyThemeInProcess(HWND hwndMain, df::ThemeMode mode, bool showSeparator) {
+// Runs while the app is still on its splash screen, so the hooks and class brushes
+// are in place before the main window is created.
+void PreloadInProcess(HWND hwnd, df::ThemeMode mode, bool showSeparator) {
+    if (mode == df::ThemeMode::Restore) return;
+    if (g_hCbtHook == nullptr) {
+        ResolveDynamicApis();
+        EnterCriticalSection(&g_cs);
+        g_activeTheme   = mode;
+        g_palette       = df::GetPalette(mode);
+        g_showSeparator = showSeparator;
+        RebuildBrushesLocked();
+        LeaveCriticalSection(&g_cs);
+        ApplyUxthemeProcessMode(mode);
+        EnsureCbtHookInstalled();
+    }
+    SetPropW(hwnd, df::kPropPreloaded, reinterpret_cast<HANDLE>(1));
+}
+
+void ApplyThemeInProcess(HWND hwndMain, df::ThemeMode mode, bool showSeparator, bool autoTheme) {
     ResolveDynamicApis();
+    g_autoTheme = autoTheme && mode != df::ThemeMode::Restore;
 
     if (mode == df::ThemeMode::Restore) {
         EnterCriticalSection(&g_cs);
@@ -768,6 +1171,11 @@ void ApplyThemeInProcess(HWND hwndMain, df::ThemeMode mode, bool showSeparator) 
         EnumWindows(EnumProcessWindowsProc, reinterpret_cast<LPARAM>(&ctx));
 
         RemovePropW(hwndMain, df::kPropPatched);
+        RemovePropW(hwndMain, df::kPropPreloaded);
+        RemovePropW(hwndMain, df::kPropDetectedTheme);
+        if (g_themeBar) RemoveWindowSubclass(g_themeBar, ThemeSourceSubclassProc, kThemeSubclassId);
+        g_themeBar = nullptr;
+        g_hwndMain    = nullptr;
         RemoveWindowSubclass(hwndMain, DarkMenuSubclassProc, kMainSubclassId);
 
         DrawMenuBar(hwndMain);
@@ -776,6 +1184,24 @@ void ApplyThemeInProcess(HWND hwndMain, df::ThemeMode mode, bool showSeparator) 
 
     if (mode == df::ThemeMode::Auto) {
         mode = df::ThemeMode::Darkest;
+    }
+
+    if (GetMenu(hwndMain) != nullptr) g_hwndMain = hwndMain;
+    if (g_themeBar) {
+        RemoveWindowSubclass(g_themeBar, ThemeSourceSubclassProc, kThemeSubclassId);
+        g_themeBar = nullptr;
+    }
+    if (g_autoTheme && g_hwndMain) {
+        ThemeBars bars;
+        EnumChildWindows(g_hwndMain, FindThemeBarsProc, reinterpret_cast<LPARAM>(&bars));
+        if (HWND source = bars.strip ? bars.strip : bars.header) {
+            WatchThemeBar(source);
+            const df::ThemeMode detected = ReadThemeFrom(source);
+            if (detected != df::ThemeMode::Auto) {
+                mode = detected;
+                SetPropW(g_hwndMain, df::kPropDetectedTheme, reinterpret_cast<HANDLE>(static_cast<INT_PTR>(mode)));
+            }
+        }
     }
 
     EnterCriticalSection(&g_cs);
@@ -799,6 +1225,25 @@ void ApplyThemeInProcess(HWND hwndMain, df::ThemeMode mode, bool showSeparator) 
     EnumWindows(EnumProcessWindowsProc, reinterpret_cast<LPARAM>(&ctx));
 }
 
+void ApplyDetectedTheme(df::ThemeMode detected) {
+    if (detected == df::ThemeMode::Auto || g_activeTheme == df::ThemeMode::Restore) return;
+    if (g_hwndMain) {
+        SetPropW(g_hwndMain, df::kPropDetectedTheme, reinterpret_cast<HANDLE>(static_cast<INT_PTR>(detected)));
+    }
+    if (detected == g_activeTheme) return;
+
+    EnterCriticalSection(&g_cs);
+    g_activeTheme = detected;
+    g_palette     = df::GetPalette(detected);
+    RebuildBrushesLocked();
+    LeaveCriticalSection(&g_cs);
+
+    PaintBarsNow();
+    ApplyUxthemeProcessMode(detected);
+    ProcessWindowWalkCtx ctx = { GetCurrentProcessId(), detected };
+    EnumWindows(EnumProcessWindowsProc, reinterpret_cast<LPARAM>(&ctx));
+}
+
 LRESULT CALLBACK DarkMenuSubclassProc(
     HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam,
     UINT_PTR uIdSubclass, DWORD_PTR
@@ -806,7 +1251,7 @@ LRESULT CALLBACK DarkMenuSubclassProc(
     if (g_msgApply != 0 && uMsg == g_msgApply) {
         const auto mode = static_cast<df::ThemeMode>(wParam);
         const bool showSeparator = (lParam & df::kApplyFlagShowSeparator) != 0;
-        ApplyThemeInProcess(hwnd, mode, showSeparator);
+        ApplyThemeInProcess(hwnd, mode, showSeparator, (lParam & df::kApplyFlagAutoTheme) != 0);
         return 1;
     }
 
@@ -818,82 +1263,13 @@ LRESULT CALLBACK DarkMenuSubclassProc(
     }
 
     switch (uMsg) {
-        case WM_UAHDRAWMENU: {
-            auto* pUDM = reinterpret_cast<UAHMENU*>(lParam);
-            MENUBARINFO mbi = {};
-            mbi.cbSize = sizeof(mbi);
-            if (GetMenuBarInfo(hwnd, OBJID_MENU, 0, &mbi)) {
-                RECT rcWindow = {};
-                GetWindowRect(hwnd, &rcWindow);
-
-                RECT rc = mbi.rcBar;
-                OffsetRect(&rc, -rcWindow.left, -rcWindow.top);
-                rc.top -= 1;
-
-                EnterCriticalSection(&g_cs);
-                if (g_hbrBg) FillRect(pUDM->hdc, &rc, g_hbrBg);
-                LeaveCriticalSection(&g_cs);
-            }
+        case WM_UAHDRAWMENU:
+            PaintMenuBar(hwnd, lParam);
             return 0;
-        }
 
-        case WM_UAHDRAWMENUITEM: {
-            auto* pUDMI = reinterpret_cast<UAHDRAWMENUITEM*>(lParam);
-
-            wchar_t text[256] = {};
-            MENUITEMINFOW mii = {};
-            mii.cbSize     = sizeof(mii);
-            mii.fMask      = MIIM_STRING;
-            mii.dwTypeData = text;
-            mii.cch        = 256;
-            GetMenuItemInfoW(pUDMI->um.hmenu, pUDMI->umi.iPosition, TRUE, &mii);
-
-            const UINT state      = pUDMI->dis.itemState;
-            const bool isHot      = (state & (ODS_HOTLIGHT | ODS_SELECTED)) != 0;
-            const bool isDisabled = (state & (ODS_DISABLED | ODS_GRAYED | ODS_INACTIVE)) != 0;
-
-            RECT rcItem = pUDMI->dis.rcItem;
-            RECT rcClient = {};
-            GetClientRect(hwnd, &rcClient);
-            MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&rcClient), 2);
-            RECT rcWindow = {};
-            GetWindowRect(hwnd, &rcWindow);
-            const int borderTop = (rcClient.top - rcWindow.top) - ComputeMenuBorderHeight(hwnd);
-
-            DWORD flags = DT_CENTER | DT_SINGLELINE | DT_VCENTER;
-            if (state & ODS_NOACCEL) flags |= DT_HIDEPREFIX;
-
-            EnterCriticalSection(&g_cs);
-            RECT rcFill = rcItem;
-            if (g_showSeparator && borderTop > rcFill.top && borderTop < rcFill.bottom) {
-                rcFill.bottom = borderTop;
-            }
-
-            HBRUSH   hbrItem   = isHot ? g_hbrHover : g_hbrBg;
-            HFONT    hFont     = g_hFont;
-            COLORREF textColor = isDisabled
-                ? g_palette.menuTextDim
-                : (isHot ? g_palette.menuTextHover : g_palette.menuText);
-
-            if (hbrItem) FillRect(pUDMI->um.hdc, &rcFill, hbrItem);
-
-            HFONT    hOldFont   = hFont ? static_cast<HFONT>(SelectObject(pUDMI->um.hdc, hFont)) : nullptr;
-            int      oldBkMode  = SetBkMode(pUDMI->um.hdc, TRANSPARENT);
-            COLORREF oldTextClr = SetTextColor(pUDMI->um.hdc, textColor);
-
-            DrawTextW(pUDMI->um.hdc, text, -1, &rcFill, flags);
-
-            if (g_showSeparator && g_hbrBorder && borderTop > rcItem.top && rcItem.bottom > borderTop) {
-                RECT rcSep = { rcItem.left, borderTop, rcItem.right, rcItem.bottom };
-                FillRect(pUDMI->um.hdc, &rcSep, g_hbrBorder);
-            }
-
-            SetTextColor(pUDMI->um.hdc, oldTextClr);
-            SetBkMode(pUDMI->um.hdc, oldBkMode);
-            if (hOldFont) SelectObject(pUDMI->um.hdc, hOldFont);
-            LeaveCriticalSection(&g_cs);
+        case WM_UAHDRAWMENUITEM:
+            PaintMenuItem(hwnd, lParam);
             return 0;
-        }
 
         case WM_NCPAINT:
         case WM_NCACTIVATE: {
@@ -930,6 +1306,8 @@ LRESULT CALLBACK DarkMenuSubclassProc(
         case WM_NCDESTROY: {
             RemovePropW(hwnd, df::kPropPatched);
             RemovePropW(hwnd, df::kPropAppliedTheme);
+            RemovePropW(hwnd, df::kPropDetectedTheme);
+            if (g_hwndMain == hwnd) g_hwndMain = nullptr;
             RemoveWindowSubclass(hwnd, DarkMenuSubclassProc, uIdSubclass);
             break;
         }
@@ -945,10 +1323,13 @@ LRESULT CALLBACK HookProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (g_msgApply == 0) {
         g_msgApply = RegisterWindowMessageW(df::kMsgApplyName);
     }
+    if (g_msgPreload == 0) {
+        g_msgPreload = RegisterWindowMessageW(df::kMsgPreloadName);
+    }
 
     if (nCode == HC_ACTION) {
         auto* pCwp = reinterpret_cast<CWPSTRUCT*>(lParam);
-        if (pCwp->message == g_msgApply) {
+        if (pCwp->message == g_msgApply || pCwp->message == g_msgPreload) {
 
             HMODULE hSelf = nullptr;
             GetModuleHandleExW(
@@ -959,11 +1340,13 @@ LRESULT CALLBACK HookProc(int nCode, WPARAM wParam, LPARAM lParam) {
 
             const auto mode = static_cast<df::ThemeMode>(pCwp->wParam);
             const bool showSeparator = (pCwp->lParam & df::kApplyFlagShowSeparator) != 0;
-            if (GetMenu(pCwp->hwnd) != nullptr && mode != df::ThemeMode::Restore) {
+            if (pCwp->message == g_msgPreload) {
+                PreloadInProcess(pCwp->hwnd, mode, showSeparator);
+            } else if (GetMenu(pCwp->hwnd) != nullptr && mode != df::ThemeMode::Restore) {
 
                 SetWindowSubclass(pCwp->hwnd, DarkMenuSubclassProc, kMainSubclassId, 0);
             } else {
-                ApplyThemeInProcess(pCwp->hwnd, mode, showSeparator);
+                ApplyThemeInProcess(pCwp->hwnd, mode, showSeparator, (pCwp->lParam & df::kApplyFlagAutoTheme) != 0);
             }
         }
     }
@@ -977,7 +1360,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
             DisableThreadLibraryCalls(hModule);
             InitializeCriticalSection(&g_cs);
             g_csInit = true;
-            g_msgApply = RegisterWindowMessageW(df::kMsgApplyName);
+            g_msgApply   = RegisterWindowMessageW(df::kMsgApplyName);
+            g_msgPreload = RegisterWindowMessageW(df::kMsgPreloadName);
             break;
 
         case DLL_PROCESS_DETACH:

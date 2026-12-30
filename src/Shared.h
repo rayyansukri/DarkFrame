@@ -52,13 +52,18 @@ constexpr wchar_t kStartupValueName[] = L"DarkFrame";
 constexpr int     kAppIconId          = 101;
 
 constexpr wchar_t kMsgApplyName[]     = L"DARKFRAME_APPLY_V1";
+constexpr wchar_t kMsgPreloadName[]   = L"DARKFRAME_PRELOAD_V1";
 constexpr wchar_t kMsgShowUiName[]    = L"DARKFRAME_SHOW_UI_V1";
 constexpr wchar_t kMsgStopName[]      = L"DARKFRAME_STOP_V1";
 
 constexpr LPARAM  kApplyFlagShowSeparator = 0x01;
+constexpr LPARAM  kApplyFlagAutoTheme     = 0x02;
 
 constexpr wchar_t kPropPatched[]         = L"DarkFrame_Patched";
+constexpr wchar_t kPropPreloaded[]       = L"DarkFrame_Preloaded";
+constexpr wchar_t kPropCloaked[]         = L"DarkFrame_Cloaked";
 constexpr wchar_t kPropAppliedTheme[]    = L"DarkFrame_AppliedTheme";
+constexpr wchar_t kPropDetectedTheme[]   = L"DarkFrame_DetectedTheme";
 constexpr wchar_t kPropStrippedCaption[] = L"DarkFrame_StrippedCaption";
 
 namespace colors {
@@ -71,7 +76,7 @@ constexpr COLORREF kMuted   = RGB(136, 136, 136);
 constexpr COLORREF kSilver  = RGB(204, 204, 204);
 constexpr COLORREF kText    = RGB(220, 220, 220);
 constexpr COLORREF kWhite   = RGB(255, 255, 255);
-constexpr COLORREF kLight   = RGB(240, 240, 240);
+constexpr COLORREF kLight   = RGB(248, 248, 248);
 }
 
 enum class ThemeMode : int {
@@ -254,6 +259,30 @@ inline void SaveConfig(const AppConfig& cfg, const std::wstring& path) {
     WritePrivateProfileStringW(L"Apps",    L"MediaEncoder",     cfg.mediaEncoder     ? L"1" : L"0", path.c_str());
     WritePrivateProfileStringW(L"Apps",    L"Audition",         cfg.audition         ? L"1" : L"0", path.c_str());
     WritePrivateProfileStringW(L"Options", L"MenuBarSeparator", cfg.menuBarSeparator ? L"1" : L"0", path.c_str());
+}
+
+inline const wchar_t* TargetAppKey(TargetApp app) {
+    switch (app) {
+        case TargetApp::PremierePro:  return L"PremierePro";
+        case TargetApp::AfterEffects: return L"AfterEffects";
+        case TargetApp::MediaEncoder: return L"MediaEncoder";
+        case TargetApp::Audition:     return L"Audition";
+        default:                      return nullptr;
+    }
+}
+
+inline ThemeMode LoadLastTheme(TargetApp app, const std::wstring& path) {
+    const wchar_t* key = TargetAppKey(app);
+    if (!key) return ThemeMode::Darkest;
+    wchar_t buf[32] = {};
+    GetPrivateProfileStringW(L"LastTheme", key, L"Darkest", buf, 32, path.c_str());
+    const ThemeMode mode = StringToThemeMode(buf);
+    return (mode == ThemeMode::Auto) ? ThemeMode::Darkest : mode;
+}
+
+inline void SaveLastTheme(TargetApp app, ThemeMode mode, const std::wstring& path) {
+    const wchar_t* key = TargetAppKey(app);
+    if (key) WritePrivateProfileStringW(L"LastTheme", key, ThemeModeToString(mode), path.c_str());
 }
 
 inline TargetApp IdentifyTargetProcessName(const wchar_t* exeName) {

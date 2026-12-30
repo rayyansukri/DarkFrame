@@ -24,6 +24,7 @@ constexpr UINT_PTR kTimerScan         = 1;
 constexpr UINT_PTR kTimerHousekeeping = 2;
 constexpr UINT_PTR kTimerAutoSettle   = 3;
 constexpr UINT_PTR kTimerThemeWatch   = 4;
+constexpr UINT_PTR kTimerPreload      = 5;
 
 constexpr DWORD kPendingPollMs     = 50;
 constexpr DWORD kPendingMaxWaitMs  = 8000;
@@ -31,6 +32,12 @@ constexpr DWORD kCoalesceScanMs    = 35;
 constexpr DWORD kAutoSettleMs      = 60;
 constexpr DWORD kThemeWatchMs      = 100;
 constexpr DWORD kHousekeepMs       = 3000;
+constexpr DWORD kPreloadPollMs     = 50;
+constexpr DWORD kPreloadMaxWaitMs  = 15000;
+constexpr DWORD kLightConfirmMs    = 400;
+constexpr DWORD kStartupPhaseMs    = 10000;
+constexpr DWORD kFastWatchMs       = 30;
+constexpr DWORD kFastWatchSpanMs   = 1200;
 
 constexpr COLORREF kUiBg           = df::colors::kDarkest;
 constexpr COLORREF kUiTitleBg      = df::colors::kDarkest;
@@ -53,6 +60,18 @@ struct PatchedInfo {
     df::ThemeMode appliedMode  = df::ThemeMode::Restore;
     df::ThemeMode lastAutoMode = df::ThemeMode::Darkest;
     bool           appliedSep   = false;
+    df::ThemeMode  candidate      = df::ThemeMode::Restore;
+    ULONGLONG      candidateSince = 0;
+    ULONGLONG      firstSampled   = 0;
+};
+
+struct PreloadInfo {
+    HWND      hwnd  = nullptr;
+    DWORD     tid   = 0;
+    HMODULE   hDll  = nullptr;
+    HHOOK     hHook = nullptr;
+    ULONGLONG since = 0;
+    bool      done  = false;
 };
 
 HWND          g_hSettingsWnd = nullptr;
@@ -61,6 +80,7 @@ std::wstring  g_configPath;
 df::AppConfig g_cfg;
 
 UINT          g_msgApply  = 0;
+UINT          g_msgPreload = 0;
 UINT          g_msgShowUi = 0;
 UINT          g_msgStop   = 0;
 
@@ -71,11 +91,14 @@ HWINEVENTHOOK g_hEvName       = nullptr;
 HWINEVENTHOOK g_hEvFg         = nullptr;
 HWINEVENTHOOK g_hEvCaptureEnd = nullptr;
 bool          g_themeWatchActive = false;
+ULONGLONG     g_fastWatchUntil   = 0;
 
 std::unordered_map<DWORD, df::TargetApp> g_pidCache;
 std::unordered_map<HWND, PatchedInfo>     g_patchedMain;
 std::unordered_map<HWND, ULONGLONG>       g_pendingMain;
 std::unordered_map<HWND, PatchedInfo>     g_patchedAux;
+std::unordered_map<DWORD, PreloadInfo>    g_preloads;
+std::unordered_map<int, df::ThemeMode>    g_lastTheme;
 ULONGLONG                                 g_lastPidCacheClear = 0;
 
 constexpr int kClientW = 336;
@@ -318,11 +341,70 @@ df::ThemeMode SampleAdobeTheme(HWND hwnd, DWORD adobePid, df::ThemeMode fallback
     return fallback;
 }
 
-df::ThemeMode ResolveThemeForWindow(HWND hwnd, DWORD pid, df::ThemeMode prevAuto) {
-    if (g_cfg.theme != df::ThemeMode::Auto) {
-        return g_cfg.theme;
+df::ThemeMode ThemeFromProp(HWND hwnd, const wchar_t* prop) {
+    return static_cast<df::ThemeMode>(reinterpret_cast<INT_PTR>(GetPropW(hwnd, prop)));
+}
+
+df::ThemeMode CurrentAutoTheme(HWND hwndMain, const PatchedInfo& info) {
+    const df::ThemeMode detected = ThemeFromProp(hwndMain, df::kPropDetectedTheme);
+    return (detected != df::ThemeMode::Auto) ? detected : info.lastAutoMode;
+}
+
+LPARAM ApplyFlags() {
+    return (g_cfg.menuBarSeparator ? df::kApplyFlagShowSeparator : 0) |
+           (g_cfg.theme == df::ThemeMode::Auto ? df::kApplyFlagAutoTheme : 0);
+}
+
+df::ThemeMode LastKnownTheme(df::TargetApp app) {
+    if (g_cfg.theme != df::ThemeMode::Auto) return g_cfg.theme;
+    const int key = static_cast<int>(app);
+    auto it = g_lastTheme.find(key);
+    if (it == g_lastTheme.end()) {
+        it = g_lastTheme.emplace(key, df::LoadLastTheme(app, g_configPath)).first;
     }
-    return SampleAdobeTheme(hwnd, pid, prevAuto);
+    return it->second;
+}
+
+void RememberTheme(df::TargetApp app, df::ThemeMode mode) {
+    if (g_cfg.theme != df::ThemeMode::Auto || LastKnownTheme(app) == mode) return;
+    g_lastTheme[static_cast<int>(app)] = mode;
+    df::SaveLastTheme(app, mode, g_configPath);
+}
+
+// The hook reads the theme from Adobe's own surfaces and applies it on the spot; this side
+// only follows. Sampling the screen is the fallback for windows the hook cannot read.
+// While an app starts up, a window that has not painted yet looks exactly like the Light
+// theme, so a switch to or from Light has to hold for a moment before it is accepted.
+df::ThemeMode ResolveThemeForWindow(HWND hwnd, PatchedInfo& info) {
+    if (g_cfg.theme != df::ThemeMode::Auto) return g_cfg.theme;
+
+    const df::ThemeMode detected = ThemeFromProp(hwnd, df::kPropDetectedTheme);
+    if (detected != df::ThemeMode::Auto) {
+        info.candidate    = df::ThemeMode::Restore;
+        info.lastAutoMode = detected;
+        RememberTheme(info.app, detected);
+        return detected;
+    }
+
+    const df::ThemeMode sampled = SampleAdobeTheme(hwnd, info.pid, info.lastAutoMode);
+    if (info.firstSampled == 0) info.firstSampled = GetTickCount64();
+    const bool startingUp    = GetTickCount64() - info.firstSampled < kStartupPhaseMs;
+    const bool involvesLight = startingUp && (sampled == df::ThemeMode::Light || info.lastAutoMode == df::ThemeMode::Light);
+    if (sampled != info.lastAutoMode && involvesLight) {
+        const ULONGLONG now = GetTickCount64();
+        if (info.candidate != sampled) {
+            info.candidate      = sampled;
+            info.candidateSince = now;
+        }
+        if (now - info.candidateSince < kLightConfirmMs) {
+            if (g_hSettingsWnd) SetTimer(g_hSettingsWnd, kTimerAutoSettle, kThemeWatchMs, nullptr);
+            return info.lastAutoMode;
+        }
+    }
+    info.candidate    = df::ThemeMode::Restore;
+    info.lastAutoMode = sampled;
+    RememberTheme(info.app, sampled);
+    return sampled;
 }
 
 void ApplyDirectDwmTitleBar(HWND hwnd, df::ThemeMode mode) {
@@ -349,7 +431,7 @@ void ApplyDirectDwmTitleBar(HWND hwnd, df::ThemeMode mode) {
 
 bool SendThemeToMainWindow(HWND hwnd, df::ThemeMode mode) {
     const bool alreadyPatched = (GetPropW(hwnd, df::kPropPatched) != nullptr);
-    const LPARAM flags = g_cfg.menuBarSeparator ? df::kApplyFlagShowSeparator : 0;
+    const LPARAM flags = ApplyFlags();
 
     if (alreadyPatched) {
         DWORD_PTR res = 0;
@@ -383,6 +465,78 @@ bool SendThemeToMainWindow(HWND hwnd, df::ThemeMode mode) {
 
     FreeLibrary(hDll);
     return ok;
+}
+
+void ReleasePreloadHook(PreloadInfo& p) {
+    if (p.hHook) { UnhookWindowsHookEx(p.hHook); p.hHook = nullptr; }
+    if (p.hDll)  { FreeLibrary(p.hDll);          p.hDll  = nullptr; }
+}
+
+// Loads the hook DLL while the app is still showing its splash screen. The message is
+// queued rather than sent, because the app is busy loading and may not respond for seconds.
+void BeginPreload(HWND hwnd, DWORD pid, df::TargetApp app) {
+    if (g_preloads.find(pid) != g_preloads.end()) return;
+
+    PreloadInfo p;
+    p.hwnd  = hwnd;
+    p.tid   = GetWindowThreadProcessId(hwnd, nullptr);
+    p.since = GetTickCount64();
+    p.hDll  = LoadLibraryW(g_dllPath.c_str());
+    if (!p.hDll) return;
+    if (auto hookProc = df::LoadProc<HOOKPROC>(p.hDll, "HookProc")) {
+        p.hHook = SetWindowsHookExW(WH_CALLWNDPROC, hookProc, p.hDll, p.tid);
+    }
+    const LPARAM flags = ApplyFlags();
+    if (!p.hHook || !SendNotifyMessageW(hwnd, g_msgPreload, static_cast<WPARAM>(LastKnownTheme(app)), flags)) {
+        ReleasePreloadHook(p);
+        return;
+    }
+    g_preloads[pid] = p;
+    if (g_hSettingsWnd) SetTimer(g_hSettingsWnd, kTimerPreload, kPreloadPollMs, nullptr);
+}
+
+void PollPreloads() {
+    bool waiting = false;
+    const ULONGLONG now = GetTickCount64();
+    for (auto it = g_preloads.begin(); it != g_preloads.end();) {
+        PreloadInfo& p = it->second;
+        if (!p.done) {
+            if (GetPropW(p.hwnd, df::kPropPreloaded) != nullptr) {
+                p.done = true;
+                ReleasePreloadHook(p);
+            } else if (!IsWindow(p.hwnd) || now - p.since > kPreloadMaxWaitMs) {
+                ReleasePreloadHook(p);
+                it = g_preloads.erase(it);
+                continue;
+            } else {
+                waiting = true;
+            }
+        }
+        ++it;
+    }
+    if (!waiting && g_hSettingsWnd) KillTimer(g_hSettingsWnd, kTimerPreload);
+}
+
+BOOL CALLBACK FindThreadWindowProc(HWND hwnd, LPARAM lParam) {
+    *reinterpret_cast<HWND*>(lParam) = hwnd;
+    return FALSE;
+}
+
+// Undoes a preload in a process whose main window was never patched.
+void RestorePreloadedThread(const PreloadInfo& p) {
+    HWND hwnd = nullptr;
+    EnumThreadWindows(p.tid, FindThreadWindowProc, reinterpret_cast<LPARAM>(&hwnd));
+    HMODULE hDll = hwnd ? LoadLibraryW(g_dllPath.c_str()) : nullptr;
+    if (!hDll) return;
+    if (auto hookProc = df::LoadProc<HOOKPROC>(hDll, "HookProc")) {
+        if (HHOOK hHook = SetWindowsHookExW(WH_CALLWNDPROC, hookProc, hDll, p.tid)) {
+            DWORD_PTR res = 0;
+            SendMessageTimeoutW(hwnd, g_msgApply, static_cast<WPARAM>(df::ThemeMode::Restore), 0,
+                                SMTO_ABORTIFHUNG, 2000, &res);
+            UnhookWindowsHookEx(hHook);
+        }
+    }
+    FreeLibrary(hDll);
 }
 
 bool HasPatchedMainForPid(DWORD pid) {
@@ -434,10 +588,8 @@ void ProcessMainWindow(const DiscoveredWindow& w) {
     }
 
     if (it != g_patchedMain.end() && it->second.pid == w.pid) {
-        const df::ThemeMode targetMode = ResolveThemeForWindow(w.hwnd, w.pid, it->second.lastAutoMode);
-        if (g_cfg.theme == df::ThemeMode::Auto) {
-            it->second.lastAutoMode = targetMode;
-        }
+        const df::ThemeMode targetMode = ResolveThemeForWindow(w.hwnd, it->second);
+        if (ThemeFromProp(w.hwnd, df::kPropAppliedTheme) == targetMode) it->second.appliedMode = targetMode;
         if (it->second.appliedMode != targetMode ||
             it->second.appliedSep  != g_cfg.menuBarSeparator ||
             GetPropW(w.hwnd, df::kPropPatched) == nullptr) {
@@ -449,7 +601,7 @@ void ProcessMainWindow(const DiscoveredWindow& w) {
         return;
     }
 
-    const df::ThemeMode initialMode = ResolveThemeForWindow(w.hwnd, w.pid, df::ThemeMode::Darkest);
+    const df::ThemeMode initialMode = LastKnownTheme(w.app);
     ApplyDirectDwmTitleBar(w.hwnd, initialMode);
 
     HMENU hMenu = GetMenu(w.hwnd);
@@ -466,6 +618,9 @@ void ProcessMainWindow(const DiscoveredWindow& w) {
     if (SendThemeToMainWindow(w.hwnd, initialMode)) {
         g_patchedMain[w.hwnd] = { w.pid, w.app, initialMode, initialMode, g_cfg.menuBarSeparator };
         g_pendingMain.erase(w.hwnd);
+        if (g_cfg.theme == df::ThemeMode::Auto && g_hSettingsWnd) {
+            SetTimer(g_hSettingsWnd, kTimerAutoSettle, kAutoSettleMs, nullptr);
+        }
     } else {
         const ULONGLONG now = GetTickCount64();
         if (g_pendingMain.find(w.hwnd) == g_pendingMain.end()) {
@@ -487,11 +642,11 @@ void ProcessAuxWindow(const DiscoveredWindow& w) {
         return;
     }
 
-    df::ThemeMode targetMode = (g_cfg.theme == df::ThemeMode::Auto) ? df::ThemeMode::Darkest : g_cfg.theme;
+    df::ThemeMode targetMode = LastKnownTheme(w.app);
     if (g_cfg.theme == df::ThemeMode::Auto) {
         for (const auto& kv : g_patchedMain) {
             if (kv.second.pid == w.pid) {
-                targetMode = kv.second.lastAutoMode;
+                targetMode = CurrentAutoTheme(kv.first, kv.second);
                 break;
             }
         }
@@ -544,11 +699,22 @@ bool IsAdobeForeground() {
     return (app != df::TargetApp::None && g_cfg.IsAppEnabled(app));
 }
 
+void StopThemeWatch();
+
 void EnsureThemeWatchRunning() {
     if (!g_serviceRunning || !g_hSettingsWnd) return;
     if (g_cfg.theme != df::ThemeMode::Auto || g_patchedMain.empty()) return;
+    const bool needsSampling = std::any_of(g_patchedMain.begin(), g_patchedMain.end(), [](const auto& kv) {
+        return ThemeFromProp(kv.first, df::kPropDetectedTheme) == df::ThemeMode::Auto;
+    });
+    if (!needsSampling) {
+        StopThemeWatch();
+        return;
+    }
     if (!g_themeWatchActive) {
-        SetTimer(g_hSettingsWnd, kTimerThemeWatch, kThemeWatchMs, nullptr);
+        // The theme can only change through a click, so look closely right after one.
+        const bool fast = GetTickCount64() < g_fastWatchUntil;
+        SetTimer(g_hSettingsWnd, kTimerThemeWatch, fast ? kFastWatchMs : kThemeWatchMs, nullptr);
         g_themeWatchActive = true;
     }
 }
@@ -568,12 +734,12 @@ void CheckAutoThemeChanges() {
         PatchedInfo& info = kv.second;
         if (!IsWindow(hwndMain) || !g_cfg.IsAppEnabled(info.app)) continue;
 
-        const df::ThemeMode targetMode = SampleAdobeTheme(hwndMain, info.pid, info.lastAutoMode);
-        info.lastAutoMode = targetMode;
+        const df::ThemeMode targetMode = ResolveThemeForWindow(hwndMain, info);
 
         if (info.appliedMode != targetMode) {
-            ApplyDirectDwmTitleBar(hwndMain, targetMode);
-            if (SendThemeToMainWindow(hwndMain, targetMode)) {
+            const bool live = (ThemeFromProp(hwndMain, df::kPropAppliedTheme) == targetMode);
+            if (!live) ApplyDirectDwmTitleBar(hwndMain, targetMode);
+            if (live || SendThemeToMainWindow(hwndMain, targetMode)) {
                 info.appliedMode = targetMode;
                 info.appliedSep  = g_cfg.menuBarSeparator;
             }
@@ -605,6 +771,19 @@ void PruneClosedWindows() {
         it = IsWindow(it->first) ? ++it : g_patchedAux.erase(it);
     }
 
+    for (auto it = g_preloads.begin(); it != g_preloads.end();) {
+        DWORD exitCode = 0;
+        HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, it->first);
+        const bool alive = hProc && GetExitCodeProcess(hProc, &exitCode) && exitCode == STILL_ACTIVE;
+        if (hProc) CloseHandle(hProc);
+        if (alive) {
+            ++it;
+        } else {
+            ReleasePreloadHook(it->second);
+            it = g_preloads.erase(it);
+        }
+    }
+
     const ULONGLONG now = GetTickCount64();
     if (now - g_lastPidCacheClear > 30000) {
         g_pidCache.clear();
@@ -626,6 +805,8 @@ void CALLBACK WinEventProc(
     if (event == EVENT_SYSTEM_CAPTUREEND) {
         if (g_cfg.theme == df::ThemeMode::Auto && g_cfg.IsAppEnabled(app) && !g_patchedMain.empty()) {
             CheckAutoThemeChanges();
+            g_fastWatchUntil = GetTickCount64() + kFastWatchSpanMs;
+            StopThemeWatch();
             if (g_hSettingsWnd) {
                 SetTimer(g_hSettingsWnd, kTimerAutoSettle, kAutoSettleMs, nullptr);
             }
@@ -637,13 +818,16 @@ void CALLBACK WinEventProc(
     if ((event == EVENT_OBJECT_CREATE || event == EVENT_OBJECT_SHOW || event == EVENT_SYSTEM_FOREGROUND)
         && g_cfg.IsAppEnabled(app)) {
         const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        if ((style & WS_CHILD) == 0 && (style & WS_VISIBLE) != 0 && !HasPatchedMainForPid(pid)) {
+            BeginPreload(hwnd, pid, app);
+        }
         if ((style & WS_CHILD) == 0 &&
             (((style & WS_CAPTION) == WS_CAPTION) || ((style & WS_DLGFRAME) != 0))) {
-            df::ThemeMode targetMode = (g_cfg.theme == df::ThemeMode::Auto) ? df::ThemeMode::Darkest : g_cfg.theme;
+            df::ThemeMode targetMode = LastKnownTheme(app);
             if (g_cfg.theme == df::ThemeMode::Auto) {
                 for (const auto& kv : g_patchedMain) {
                     if (kv.second.pid == pid) {
-                        targetMode = kv.second.lastAutoMode;
+                        targetMode = CurrentAutoTheme(kv.first, kv.second);
                         break;
                     }
                 }
@@ -723,6 +907,11 @@ void UninstallWinEventHooks() {
 }
 
 void RestoreAllPatchedWindows() {
+    for (auto& kv : g_preloads) {
+        ReleasePreloadHook(kv.second);
+        if (kv.second.done && !HasPatchedMainForPid(kv.first)) RestorePreloadedThread(kv.second);
+    }
+    g_preloads.clear();
     for (const auto& kv : g_patchedMain) {
         if (IsWindow(kv.first)) {
             SendThemeToMainWindow(kv.first, df::ThemeMode::Restore);
@@ -776,6 +965,7 @@ void StopService(HWND hwnd) {
     g_serviceRunning = false;
     KillTimer(hwnd, kTimerScan);
     KillTimer(hwnd, kTimerAutoSettle);
+    KillTimer(hwnd, kTimerPreload);
     StopThemeWatch();
     KillTimer(hwnd, kTimerHousekeeping);
     UninstallWinEventHooks();
@@ -1251,11 +1441,18 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPa
                         ScanAndApplyAll();
                     }
                 }
+            } else if (wParam == kTimerPreload) {
+                PollPreloads();
             } else if (wParam == kTimerThemeWatch) {
                 if (g_cfg.theme != df::ThemeMode::Auto || g_patchedMain.empty() || !IsAdobeForeground()) {
                     StopThemeWatch();
                 } else {
                     CheckAutoThemeChanges();
+                    if (g_fastWatchUntil != 0 && GetTickCount64() >= g_fastWatchUntil) {
+                        g_fastWatchUntil = 0;
+                        StopThemeWatch();
+                        EnsureThemeWatchRunning();
+                    }
                 }
             } else if (wParam == kTimerHousekeeping) {
                 PruneClosedWindows();
@@ -1366,6 +1563,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
     const bool requestStop     = HasArg(lpCmdLine, L"--stop")       || HasArg(lpCmdLine, L"/stop");
 
     g_msgApply  = RegisterWindowMessageW(df::kMsgApplyName);
+    g_msgPreload = RegisterWindowMessageW(df::kMsgPreloadName);
     g_msgShowUi = RegisterWindowMessageW(df::kMsgShowUiName);
     g_msgStop   = RegisterWindowMessageW(df::kMsgStopName);
 
