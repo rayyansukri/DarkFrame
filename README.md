@@ -47,6 +47,8 @@
   </tr>
 </table>
 
+**Updating from v1?** Close your Adobe apps, click **Stop Service** in the old version, and close it. Then replace the old files with the new ones.
+
 ### "Windows protected your PC"
 
 DarkFrame doesn't have a paid signing certificate, so Windows shows this warning the first time you open it. Click **More info**, then **Run anyway**. You can check the [VirusTotal report](https://www.virustotal.com/gui/file/1ec2c6807ad2836a45d3f2f06aa2c04e3479ba5ec1dda5793a8cc60ae7ba8619) first or build it from source.
