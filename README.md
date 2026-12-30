@@ -5,7 +5,8 @@
 <h1 align="center">DarkFrame</h1>
 
 <p align="center">
-  A small Windows app that makes the title bars, menus, and dialogs in Premiere Pro, Media Encoder, After Effects, and Audition match their dark theme.
+  No more white title bars, menus, and dialogs in Premiere Pro, Media Encoder, After Effects, and Audition.<br>
+  This small Windows app matches them to your dark theme without touching Adobe's files or your projects.
 </p>
 
 <table width="100%">
