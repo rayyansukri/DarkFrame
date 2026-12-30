@@ -26,12 +26,21 @@
 - Adobe After Effects (and Beta)
 - Adobe Audition (and Beta)
 
-Tested directly on Premiere Pro and Media Encoder (Windows 11 x64). After Effects and Audition share the same DVA window architecture and are supported automatically.
+### Testing Status
+
+- **Tested directly:** Premiere Pro 2027 and Media Encoder 2027 on Windows 11 (x64).
+- **Not tested directly yet:** After Effects, Audition, older Premiere Pro versions, and Windows 10. After Effects and Audition share the same DVA window architecture, so they are expected to work.
+- **May look slightly different:** Audition and older Premiere Pro versions use a brightness slider, while DarkFrame has three fixed shades, so the frame color may not match exactly.
+- **May not work:** Adobe apps that are run as administrator.
+
+If something looks wrong in one of the untested apps, please open an issue.
 
 ## Features
 
 - Darkens Win32 title bars, menu bars, right-click menus, dropdowns, dialogs, tool windows, and tooltips
 - Automatically matches your Adobe app's Darkest, Dark, or Light UI brightness (independent of the Windows theme)
+- Switches almost instantly when you change the theme in Adobe's preferences
+- Prevents white flashes when Adobe windows, the Home screen, and dialogs open or close
 - Optional menu bar separator line (off by default for a flat look)
 - Removes the blank top bar on untitled modal alerts (such as the "Save project" prompt)
 - Runs quietly in the background under 2 MB of RAM with no system tray icon
@@ -45,7 +54,7 @@ Tested directly on Premiere Pro and Media Encoder (Windows 11 x64). After Effect
   <tr>
     <td valign="middle">
       <ol>
-        <li>Go to the <strong>Releases</strong> page and download <code>DarkFrame-v1.0.1-x64-Portable.zip</code>.</li>
+        <li>Go to the <strong>Releases</strong> page and download <code>DarkFrame-v2.0-x64-Portable.zip</code>.</li>
         <li>Extract the <code>DarkFrame</code> folder anywhere (keep <code>DarkFrame.exe</code> and <code>DarkFrameHook.dll</code> together).</li>
         <li>Double-click <code>DarkFrame.exe</code>.</li>
         <li>Check the applications you use and click <strong>Start Service</strong>.</li>
@@ -59,6 +68,15 @@ Tested directly on Premiere Pro and Media Encoder (Windows 11 x64). After Effect
   </tr>
 </table>
 
+### Updating from v1
+
+Quit the old version first. If v1 is still running, opening v2 only brings the old window back up.
+
+1. Close your Adobe apps.
+2. Open the old `DarkFrame.exe`, click **Stop Service**, then close the window.
+3. Replace `DarkFrame.exe` and `DarkFrameHook.dll` with the new ones. Keep `config.ini` if you want to keep your settings.
+4. Open the new `DarkFrame.exe` and click **Start Service**. The bottom-right corner of the window should show `v2.0`.
+
 ### First Launch ("Windows protected your PC")
 
 Because DarkFrame is a free open-source release without a paid signing certificate, Windows Defender SmartScreen will show **"Windows protected your PC"** (`Unknown publisher`) the first time you open `DarkFrame.exe`:
@@ -66,7 +84,7 @@ Because DarkFrame is a free open-source release without a paid signing certifica
 1. Click **More info**.
 2. Click **Run anyway**.
 
-This prompt only appears once. You can also check the [VirusTotal scan report (v1.0.1)](https://www.virustotal.com/gui/file/5c60881a350ea869502f21846ddaa461789b0eaff34a4f6b9062e91b187a9601), verify `SHA256SUMS.txt` on the Releases page, or build `DarkFrame.exe` yourself from source (see **Building from Source** below).
+This prompt only appears once. You can also check the [VirusTotal scan report (v2.0)](https://www.virustotal.com/gui/file/2a6d4505abcf138197ed9dde0beb7fef851178a80dd2fab7bf98f82bb3ab8275), verify `SHA256SUMS.txt` on the Releases page, or build `DarkFrame.exe` yourself from source (see **Building from Source** below).
 
 ## Advanced & Developer Info (Optional)
 
