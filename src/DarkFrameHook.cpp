@@ -156,27 +156,54 @@ void ApplyClassBrushToWindowLocked(HWND hwnd, bool ownsMenu = false) {
     SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, reinterpret_cast<LONG_PTR>(g_hbrClassBg));
 }
 
+bool IsOwnWindowOfClass(HWND hwnd, ATOM atom) {
+    DWORD pid = 0;
+    return IsWindow(hwnd) && GetWindowThreadProcessId(hwnd, &pid) != 0 && pid == GetCurrentProcessId() &&
+           static_cast<ATOM>(GetClassWord(hwnd, GCW_ATOM)) == atom;
+}
+
+struct ClassWindowSearch {
+    ATOM atom  = 0;
+    HWND found = nullptr;
+};
+
+BOOL CALLBACK FindChildOfClassProc(HWND hwnd, LPARAM lParam) {
+    auto* search = reinterpret_cast<ClassWindowSearch*>(lParam);
+    if (IsOwnWindowOfClass(hwnd, search->atom)) search->found = hwnd;
+    return search->found == nullptr;
+}
+
+BOOL CALLBACK FindWindowOfClassProc(HWND hwnd, LPARAM lParam) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid != GetCurrentProcessId()) return TRUE;
+    if (FindChildOfClassProc(hwnd, lParam)) EnumChildWindows(hwnd, FindChildOfClassProc, lParam);
+    return reinterpret_cast<ClassWindowSearch*>(lParam)->found == nullptr;
+}
+
 void UpdateAllTrackedClassBrushesLocked(HBRUSH hNewBrush) {
     HBRUSH hOldClassBrush = g_hbrClassBg;
     g_hbrClassBg = hNewBrush;
+    bool oldBrushInUse = false;
 
-    for (auto it = g_classSampleHwnds.begin(); it != g_classSampleHwnds.end();) {
-        if (IsWindow(it->second)) {
-            if (g_hbrClassBg) {
-                SetClassLongPtrW(it->second, GCLP_HBRBACKGROUND, reinterpret_cast<LONG_PTR>(g_hbrClassBg));
-            } else {
-                auto oit = g_origClassBrushes.find(it->first);
-                if (oit != g_origClassBrushes.end()) {
-                    SetClassLongPtrW(it->second, GCLP_HBRBACKGROUND, static_cast<LONG_PTR>(oit->second));
-                }
+    for (auto& kv : g_classSampleHwnds) {
+        // The last window seen may be a dialog that has closed since, while others of its class live on.
+        if (!IsOwnWindowOfClass(kv.second, kv.first)) {
+            ClassWindowSearch search;
+            search.atom = kv.first;
+            EnumWindows(FindWindowOfClassProc, reinterpret_cast<LPARAM>(&search));
+            if (!search.found) {
+                oldBrushInUse = true;
+                continue;
             }
-            ++it;
-        } else {
-            it = g_classSampleHwnds.erase(it);
+            kv.second = search.found;
         }
+        const LONG_PTR brush = g_hbrClassBg ? reinterpret_cast<LONG_PTR>(g_hbrClassBg)
+                                            : static_cast<LONG_PTR>(g_origClassBrushes[kv.first]);
+        SetClassLongPtrW(kv.second, GCLP_HBRBACKGROUND, brush);
     }
 
-    if (hOldClassBrush) {
+    if (hOldClassBrush && !oldBrushInUse) {
         DeleteObject(hOldClassBrush);
     }
 }
@@ -281,6 +308,29 @@ void ApplyTooltipTheme(HWND hwnd, df::ThemeMode mode) {
     }
 
     SetWindowTheme(hwnd, isDark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
+}
+
+// Read-only text boxes in Adobe's dialogs (New Sequence, System Info) are plain Windows
+// controls, whose scroll bars stay white. Only the scroll bar changes; Adobe colours the text.
+bool HasNativeScrollBar(HWND hwnd, HWND parent, LONG_PTR style) {
+    if ((style & WS_CHILD) == 0 || (style & (WS_VSCROLL | WS_HSCROLL)) == 0) return false;
+    wchar_t cls[64] = {};
+    if (GetClassNameW(hwnd, cls, 64) <= 0) return false;
+    if (_wcsicmp(cls, L"Edit") != 0 && _wcsicmp(cls, L"ListBox") != 0) return false;
+    return GetClassNameW(parent, cls, 64) > 0 && _wcsnicmp(cls, L"DroverLord", 10) == 0;
+}
+
+void ApplyScrollBarTheme(HWND hwnd, df::ThemeMode mode) {
+    const bool isDark = (mode != df::ThemeMode::Restore && mode != df::ThemeMode::Light);
+    if (g_pAllowDarkModeForWindow) g_pAllowDarkModeForWindow(hwnd, isDark ? TRUE : FALSE);
+    SetWindowTheme(hwnd, isDark ? L"DarkMode_Explorer" : nullptr, nullptr);
+}
+
+BOOL CALLBACK ThemeScrollBarsProc(HWND hwnd, LPARAM lParam) {
+    if (HasNativeScrollBar(hwnd, GetAncestor(hwnd, GA_PARENT), GetWindowLongPtrW(hwnd, GWL_STYLE))) {
+        ApplyScrollBarTheme(hwnd, static_cast<df::ThemeMode>(lParam));
+    }
+    return TRUE;
 }
 
 int ComputeMenuBorderHeight(HWND hwnd) {
@@ -677,6 +727,8 @@ BOOL CALLBACK EnumProcessWindowsProc(HWND hwnd, LPARAM lParam) {
         return TRUE;
     }
 
+    EnumChildWindows(hwnd, ThemeScrollBarsProc, static_cast<LPARAM>(ctx->mode));
+
     const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     if ((style & WS_CAPTION) == WS_CAPTION) {
         ApplyTitleBarTheme(hwnd, ctx->mode);
@@ -724,6 +776,7 @@ LRESULT CALLBACK CbtHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 const CREATESTRUCTW* cs = pCreate->lpcs;
                 ApplyClassBrushToWindowLocked(hwnd, (cs->style & WS_CHILD) == 0 && cs->hMenu != nullptr);
                 LeaveCriticalSection(&g_cs);
+                if (HasNativeScrollBar(hwnd, cs->hwndParent, cs->style)) ApplyScrollBarTheme(hwnd, g_activeTheme);
             }
         } else if (nCode == HCBT_ACTIVATE) {
             HWND hwnd = reinterpret_cast<HWND>(wParam);

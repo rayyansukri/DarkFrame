@@ -1,5 +1,6 @@
 #include "Shared.h"
 #include <commctrl.h>
+#include <shellapi.h>
 #include <uxtheme.h>
 #include <algorithm>
 #include <unordered_map>
@@ -110,6 +111,8 @@ HFONT  g_hUiFont        = nullptr;
 HFONT  g_hStatusFont    = nullptr;
 HBRUSH g_hbrUiBg        = nullptr;
 HWND   g_hoveredBtn     = nullptr;
+RECT   g_rcVersion      = {};
+bool   g_versionHover   = false;
 
 using fnGetDpiForWindow          = UINT(WINAPI*)(HWND);
 using fnAdjustWindowRectExForDpi = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
@@ -1256,13 +1259,35 @@ void PaintStatusBar(HWND hwnd, HDC hdc) {
     RECT rcLeft = { dotX + dotSize + S(6), rcBar.top + 1, rcClient.right / 2, rcBar.bottom };
     DrawTextW(hdc, leftText, -1, &rcLeft, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
+    SIZE szVersion = {};
+    SIZE szSeparator = {};
+    constexpr wchar_t kSeparator[] = L"  |  ";
+    GetTextExtentPoint32W(hdc, df::kAppVersion, lstrlenW(df::kAppVersion), &szVersion);
+    GetTextExtentPoint32W(hdc, kSeparator, lstrlenW(kSeparator), &szSeparator);
+
+    const int textRight = rcClient.right - S(10);
+    RECT rcVersion = { textRight - szVersion.cx, rcBar.top + 1, textRight, rcBar.bottom };
+    g_rcVersion = { rcVersion.left - S(4), rcVersion.top, rcVersion.right + S(4), rcVersion.bottom };
+
+    SetTextColor(hdc, g_versionHover ? kBtnTextHover : kUiStatusText);
+    DrawTextW(hdc, df::kAppVersion, -1, &rcVersion, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
     SetTextColor(hdc, kUiStatusText);
-    RECT rcRight = { rcClient.right / 2 - S(40), rcBar.top + 1, rcClient.right - S(10), rcBar.bottom };
+    RECT rcSeparator = { rcVersion.left - szSeparator.cx, rcBar.top + 1, rcVersion.left, rcBar.bottom };
+    DrawTextW(hdc, kSeparator, -1, &rcSeparator, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+
+    RECT rcRight = { rcClient.right / 2 - S(80), rcBar.top + 1, rcSeparator.left, rcBar.bottom };
     DrawTextW(hdc, rightText, -1, &rcRight, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
     SetTextColor(hdc, oldClr);
     SetBkMode(hdc, oldBk);
     SelectObject(hdc, hOldFont);
+}
+
+void SetVersionHover(HWND hwnd, bool hover) {
+    if (g_versionHover == hover) return;
+    g_versionHover = hover;
+    InvalidateRect(hwnd, &g_rcVersion, FALSE);
 }
 
 void TrimWorkingSet() {
@@ -1504,6 +1529,39 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPa
             DrawDarkGroupFrame(hdc, L"Options",      12, 92, 312, 72);
             PaintStatusBar(hwnd, hdc);
             EndPaint(hwnd, &ps);
+            return 0;
+        }
+
+        case WM_MOUSEMOVE: {
+            const POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+            const bool hover = PtInRect(&g_rcVersion, pt) != FALSE;
+            if (hover && !g_versionHover) {
+                TRACKMOUSEEVENT tme = { sizeof(tme), TME_LEAVE, hwnd, 0 };
+                TrackMouseEvent(&tme);
+            }
+            SetVersionHover(hwnd, hover);
+            return 0;
+        }
+
+        case WM_MOUSELEAVE:
+            SetVersionHover(hwnd, false);
+            return 0;
+
+        case WM_SETCURSOR: {
+            POINT pt = {};
+            if (reinterpret_cast<HWND>(wParam) == hwnd && LOWORD(lParam) == HTCLIENT &&
+                GetCursorPos(&pt) && ScreenToClient(hwnd, &pt) && PtInRect(&g_rcVersion, pt)) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+            break;
+        }
+
+        case WM_LBUTTONUP: {
+            const POINT pt = { static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)) };
+            if (PtInRect(&g_rcVersion, pt)) {
+                ShellExecuteW(hwnd, L"open", df::kReleasesUrl, nullptr, nullptr, SW_SHOWNORMAL);
+            }
             return 0;
         }
 

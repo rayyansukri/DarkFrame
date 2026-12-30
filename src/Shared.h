@@ -50,6 +50,8 @@ constexpr wchar_t kMutexName[]        = L"Local\\DarkFrame_SingleInstance_V1";
 constexpr wchar_t kSettingsClass[]    = L"DarkFrame_SettingsWindow_V1";
 constexpr wchar_t kStartupValueName[] = L"DarkFrame";
 constexpr int     kAppIconId          = 101;
+constexpr wchar_t kAppVersion[]       = L"v2.0";
+constexpr wchar_t kReleasesUrl[]      = L"https://github.com/rayyansukri/DarkFrame/releases/latest";
 
 constexpr wchar_t kMsgApplyName[]     = L"DARKFRAME_APPLY_V1";
 constexpr wchar_t kMsgPreloadName[]   = L"DARKFRAME_PRELOAD_V1";
