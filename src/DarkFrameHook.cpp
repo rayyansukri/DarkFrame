@@ -840,7 +840,8 @@ void PaintMenuItem(HWND hwnd, LPARAM lParam) {
     int      oldBkMode  = SetBkMode(pUDMI->um.hdc, TRANSPARENT);
     COLORREF oldTextClr = SetTextColor(pUDMI->um.hdc, textColor);
 
-    DrawTextW(pUDMI->um.hdc, text, -1, &rcFill, flags);
+    // Centred in the whole item, so the separator does not nudge the text up.
+    DrawTextW(pUDMI->um.hdc, text, -1, &rcItem, flags);
 
     if (g_showSeparator && g_hbrBorder && borderTop > rcItem.top && rcItem.bottom > borderTop) {
         RECT rcSep = { rcItem.left, borderTop, rcItem.right, rcItem.bottom };
@@ -1153,10 +1154,9 @@ LRESULT CALLBACK ThemeSourceSubclassProc(
     }
     if (uMsg == WM_NCDESTROY) {
         RemoveWindowSubclass(hwnd, ThemeSourceSubclassProc, uIdSubclass);
-        if (hwnd == g_themeBar) {
-            g_themeBar = nullptr;
-            if (g_hwndMain) RemovePropW(g_hwndMain, df::kPropDetectedTheme);
-        }
+        // Opening a project rebuilds the bars, which takes seconds. The detected theme stays
+        // in place meanwhile, so nobody has to guess it from a half-painted screen.
+        if (hwnd == g_themeBar) g_themeBar = nullptr;
     }
     return DefSubclassProc(hwnd, uMsg, wParam, lParam);
 }
@@ -1172,7 +1172,9 @@ void TrackThemeSources(const CWPRETSTRUCT* ret) {
     if (ret->message != WM_WINDOWPOSCHANGED && ret->message != WM_SHOWWINDOW) return;
     if ((GetWindowLongPtrW(ret->hwnd, GWL_STYLE) & WS_CHILD) == 0) return;
     if (!IsDroverPanel(ret->hwnd) || GetWindow(ret->hwnd, GW_CHILD) != nullptr) return;
-    if (!IsStatusStrip(ret->hwnd) && (g_themeBar != nullptr || !IsHeaderBar(ret->hwnd))) return;
+    // A bar's outer window shows up before the inner one that gets painted. Do not settle for it.
+    const bool watching = g_themeBar != nullptr && GetWindow(g_themeBar, GW_CHILD) == nullptr;
+    if (!IsStatusStrip(ret->hwnd) && (watching || !IsHeaderBar(ret->hwnd))) return;
     WatchThemeBar(ret->hwnd);
 }
 

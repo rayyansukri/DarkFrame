@@ -76,6 +76,7 @@ constexpr COLORREF kDark    = RGB(50, 50, 50);
 constexpr COLORREF kBorder  = RGB(68, 68, 68);
 constexpr COLORREF kMuted   = RGB(136, 136, 136);
 constexpr COLORREF kSilver  = RGB(204, 204, 204);
+constexpr COLORREF kDivider = RGB(213, 213, 213);
 constexpr COLORREF kText    = RGB(220, 220, 220);
 constexpr COLORREF kWhite   = RGB(255, 255, 255);
 constexpr COLORREF kLight   = RGB(248, 248, 248);
@@ -139,7 +140,7 @@ inline ThemePalette GetPalette(ThemeMode resolved) {
                 kDarkest,
                 kBlack,
                 kMuted,
-                kSilver,
+                kDivider,
                 kLight,
             };
 

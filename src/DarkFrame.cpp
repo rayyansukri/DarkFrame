@@ -266,6 +266,9 @@ df::ThemeMode SampleAdobeTheme(HWND hwnd, DWORD adobePid, df::ThemeMode fallback
     HDC hdcScreen = GetDC(nullptr);
     if (!hdcScreen) return fallback;
 
+    // Adobe's lightest background is 248. Pure white is a window that has not painted yet.
+    auto isUnpainted = [](COLORREF c) { return c == RGB(255, 255, 255); };
+
     auto classifyLum = [](const std::vector<int>& lums) -> df::ThemeMode {
         std::vector<int> sorted = lums;
         std::sort(sorted.begin(), sorted.end());
@@ -295,7 +298,7 @@ df::ThemeMode SampleAdobeTheme(HWND hwnd, DWORD adobePid, df::ThemeMode fallback
         if (hRoot != hwnd || IsTransientOverlayWindow(hRoot)) continue;
 
         COLORREF c = GetPixel(hdcScreen, x, headerY);
-        if (c == CLR_INVALID) continue;
+        if (c == CLR_INVALID || isUnpainted(c)) continue;
         const int lum = (299 * GetRValue(c) + 587 * GetGValue(c) + 114 * GetBValue(c)) / 1000;
         mainLums.push_back(lum);
     }
@@ -322,7 +325,7 @@ df::ThemeMode SampleAdobeTheme(HWND hwnd, DWORD adobePid, df::ThemeMode fallback
         if (underPid != adobePid) continue;
 
         COLORREF c = GetPixel(hdcScreen, pt.x, pt.y);
-        if (c == CLR_INVALID) continue;
+        if (c == CLR_INVALID || isUnpainted(c)) continue;
         const int lum = (299 * GetRValue(c) + 587 * GetGValue(c) + 114 * GetBValue(c)) / 1000;
         bodyLums.push_back(lum);
     }
@@ -1090,7 +1093,8 @@ void DrawClassicActionButton(const DRAWITEMSTRUCT* dis, const wchar_t* label) {
 
     const bool disabled = (dis->itemState & ODS_DISABLED) != 0;
     const bool pressed  = !disabled && ((dis->itemState & ODS_SELECTED) != 0);
-    const bool focused  = !disabled && ((dis->itemState & ODS_FOCUS) != 0);
+    const bool focused  = !disabled && ((dis->itemState & ODS_FOCUS) != 0) &&
+                          ((dis->itemState & ODS_NOFOCUSRECT) == 0);
     const bool hovered  = !disabled && (g_hoveredBtn == dis->hwndItem);
 
     COLORREF bg  = disabled ? kUiBg
@@ -1690,6 +1694,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
 
     MSG msg = {};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        // Once Tab is pressed, Windows keeps drawing focus rectangles, even for the mouse.
+        if (msg.message == WM_LBUTTONDOWN) {
+            SendMessageW(g_hSettingsWnd, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEFOCUS), 0);
+        }
         if (!IsDialogMessageW(g_hSettingsWnd, &msg)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);

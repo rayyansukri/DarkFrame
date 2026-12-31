@@ -17,7 +17,7 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName",      "DarkFrame"
-            VALUE "FileDescription",  "DarkFrame - Native Dark UI Utility"
+            VALUE "FileDescription",  "DarkFrame"
             VALUE "FileVersion",      "2.0.0.0"
             VALUE "InternalName",     "DarkFrame"
             VALUE "LegalCopyright",   "MIT License - github.com/rayyansukri/DarkFrame"
