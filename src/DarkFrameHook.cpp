@@ -57,8 +57,8 @@ bool             g_csInit = false;
 
 df::ThemeMode    g_activeTheme   = df::ThemeMode::Darkest;
 df::ThemePalette g_palette       = df::GetPalette(df::ThemeMode::Darkest);
-bool              g_showSeparator = false;
-bool              g_autoTheme     = false;
+bool             g_showSeparator = false;
+bool             g_autoTheme     = false;
 
 HBRUSH g_hbrBg      = nullptr;
 HBRUSH g_hbrHover   = nullptr;
@@ -71,15 +71,15 @@ UINT   g_fontDpi    = 0;
 std::unordered_map<ATOM, ULONG_PTR> g_origClassBrushes;
 std::unordered_map<ATOM, HWND>      g_classSampleHwnds;
 
-HHOOK  g_hCbtHook    = nullptr;
-HHOOK  g_hCwpRetHook = nullptr;
-HMODULE g_hSelfModule = nullptr;
-HWND   g_hwndMain    = nullptr;
-HWND   g_themeBar = nullptr;
-bool   g_borrowingStyle = false;
-DWORD  g_hookTid     = 0;
-UINT   g_msgApply    = 0;
-UINT   g_msgPreload  = 0;
+HHOOK   g_hCbtHook       = nullptr;
+HHOOK   g_hCwpRetHook    = nullptr;
+HMODULE g_hSelfModule    = nullptr;
+HWND    g_hwndMain       = nullptr;
+HWND    g_themeBar       = nullptr;
+bool    g_borrowingStyle = false;
+DWORD   g_hookTid        = 0;
+UINT    g_msgApply       = 0;
+UINT    g_msgPreload     = 0;
 
 using fnAllowDarkModeForWindow = BOOL(WINAPI*)(HWND, BOOL);
 using fnSetPreferredAppMode    = int(WINAPI*)(int);
@@ -258,32 +258,18 @@ void ApplyUxthemeProcessMode(df::ThemeMode mode) {
 
 void ApplyTitleBarTheme(HWND hwnd, df::ThemeMode mode) {
     if (!IsWindow(hwnd)) return;
+    df::SetTitleBarColors(hwnd, mode);
 
-    if (mode == df::ThemeMode::Restore) {
-        BOOL useDark = FALSE;
-        if (FAILED(DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof(useDark)))) {
-            DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, &useDark, sizeof(useDark));
-        }
-        COLORREF defColor = DWMWA_COLOR_DEFAULT;
-        DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &defColor, sizeof(defColor));
-        if (g_pAllowDarkModeForWindow) g_pAllowDarkModeForWindow(hwnd, FALSE);
-        RemovePropW(hwnd, df::kPropAppliedTheme);
-        return;
-    }
-
-    const df::ThemePalette pal = df::GetPalette(mode);
-    BOOL useDark = pal.useDarkDwm ? TRUE : FALSE;
-
-    if (FAILED(DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof(useDark)))) {
-        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, &useDark, sizeof(useDark));
-    }
-    DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &pal.captionBg, sizeof(pal.captionBg));
-
+    const bool restore = (mode == df::ThemeMode::Restore);
     if (g_pAllowDarkModeForWindow) {
-        g_pAllowDarkModeForWindow(hwnd, useDark);
+        g_pAllowDarkModeForWindow(hwnd, !restore && df::GetPalette(mode).useDarkDwm ? TRUE : FALSE);
     }
 
-    SetPropW(hwnd, df::kPropAppliedTheme, reinterpret_cast<HANDLE>(static_cast<INT_PTR>(mode)));
+    if (restore) {
+        RemovePropW(hwnd, df::kPropAppliedTheme);
+    } else {
+        SetPropW(hwnd, df::kPropAppliedTheme, reinterpret_cast<HANDLE>(static_cast<INT_PTR>(mode)));
+    }
 }
 
 void ApplyTooltipTheme(HWND hwnd, df::ThemeMode mode) {
@@ -695,7 +681,7 @@ LRESULT CALLBACK PopupMenuSubclassProc(
 }
 
 struct ProcessWindowWalkCtx {
-    DWORD          pid;
+    DWORD         pid;
     df::ThemeMode mode;
 };
 
@@ -1087,8 +1073,8 @@ BOOL CALLBACK FindThemeBarsProc(HWND hwnd, LPARAM lParam) {
     auto* bars = reinterpret_cast<ThemeBars*>(lParam);
     // Each bar is a pair of nested windows; only the inner one is painted.
     if (IsDroverPanel(hwnd) && GetWindow(hwnd, GW_CHILD) == nullptr) {
-        if (!bars->strip && IsStatusStrip(hwnd))       bars->strip  = hwnd;
-        else if (!bars->header && IsHeaderBar(hwnd))   bars->header = hwnd;
+        if (!bars->strip && IsStatusStrip(hwnd))     bars->strip  = hwnd;
+        else if (!bars->header && IsHeaderBar(hwnd)) bars->header = hwnd;
     }
     return TRUE;
 }
@@ -1250,7 +1236,7 @@ void ApplyThemeInProcess(HWND hwndMain, df::ThemeMode mode, bool showSeparator, 
         RemovePropW(hwndMain, df::kPropDetectedTheme);
         if (g_themeBar) RemoveWindowSubclass(g_themeBar, ThemeSourceSubclassProc, kThemeSubclassId);
         g_themeBar = nullptr;
-        g_hwndMain    = nullptr;
+        g_hwndMain = nullptr;
         RemoveWindowSubclass(hwndMain, DarkMenuSubclassProc, kMainSubclassId);
 
         DrawMenuBar(hwndMain);
@@ -1410,7 +1396,6 @@ LRESULT CALLBACK HookProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION) {
         auto* pCwp = reinterpret_cast<CWPSTRUCT*>(lParam);
         if (pCwp->message == g_msgApply || pCwp->message == g_msgPreload) {
-
             HMODULE hSelf = nullptr;
             GetModuleHandleExW(
                 GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -1423,7 +1408,6 @@ LRESULT CALLBACK HookProc(int nCode, WPARAM wParam, LPARAM lParam) {
             if (pCwp->message == g_msgPreload) {
                 PreloadInProcess(pCwp->hwnd, mode, showSeparator);
             } else if (GetMenu(pCwp->hwnd) != nullptr && mode != df::ThemeMode::Restore) {
-
                 SetWindowSubclass(pCwp->hwnd, DarkMenuSubclassProc, kMainSubclassId, 0);
             } else {
                 ApplyThemeInProcess(pCwp->hwnd, mode, showSeparator, (pCwp->lParam & df::kApplyFlagAutoTheme) != 0);
@@ -1458,7 +1442,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
             break;
 
         case DLL_PROCESS_DETACH:
-
             if (reserved == nullptr) {
                 RemoveCbtHook();
                 CleanupResources();

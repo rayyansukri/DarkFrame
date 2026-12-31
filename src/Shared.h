@@ -115,7 +115,6 @@ inline ThemePalette GetPalette(ThemeMode resolved) {
     using namespace colors;
     switch (resolved) {
         case ThemeMode::Dark:
-
             return {
                 true,
                 2,
@@ -130,7 +129,6 @@ inline ThemePalette GetPalette(ThemeMode resolved) {
             };
 
         case ThemeMode::Light:
-
             return {
                 false,
                 3,
@@ -146,7 +144,6 @@ inline ThemePalette GetPalette(ThemeMode resolved) {
 
         case ThemeMode::Darkest:
         default:
-
             return {
                 true,
                 2,
@@ -308,6 +305,26 @@ inline Fn LoadProc(HMODULE hMod, LPCSTR name) {
     return reinterpret_cast<Fn>(reinterpret_cast<void*>(p));
 }
 
+inline void SetImmersiveDarkMode(HWND hwnd, bool dark) {
+    BOOL useDark = dark ? TRUE : FALSE;
+    if (FAILED(DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof(useDark)))) {
+        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, &useDark, sizeof(useDark));
+    }
+}
+
+inline void SetTitleBarColors(HWND hwnd, ThemeMode mode) {
+    const bool restore = (mode == ThemeMode::Restore);
+    const ThemePalette pal = GetPalette(mode);
+    const COLORREF caption = restore ? DWMWA_COLOR_DEFAULT : pal.captionBg;
+    SetImmersiveDarkMode(hwnd, !restore && pal.useDarkDwm);
+    DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption, sizeof(caption));
+}
+
+inline void SetAlertBorderColor(HWND hwnd, ThemeMode mode) {
+    const COLORREF border = (mode == ThemeMode::Light) ? colors::kSilver : colors::kBorder;
+    DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border, sizeof(border));
+}
+
 inline bool IsBlankAlertDialog(HWND hwnd) {
     if (!IsWindow(hwnd)) return false;
     if (GetPropW(hwnd, kPropStrippedCaption) != nullptr) return false;
@@ -366,8 +383,7 @@ inline void TryStripBlankAlertCaption(HWND hwnd, ThemeMode mode) {
     DWORD cornerPref = 2;
     DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &cornerPref, sizeof(cornerPref));
 
-    COLORREF borderClr = (mode == ThemeMode::Light) ? colors::kSilver : colors::kBorder;
-    DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &borderClr, sizeof(borderClr));
+    SetAlertBorderColor(hwnd, mode);
 
     SetWindowPos(hwnd, nullptr, newX, newY, newW, newH,
                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);

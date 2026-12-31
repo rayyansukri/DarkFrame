@@ -61,14 +61,14 @@ constexpr COLORREF kBtnHi          = df::colors::kBorder;
 constexpr COLORREF kBtnLo          = df::colors::kBlack;
 
 struct PatchedInfo {
-    DWORD          pid          = 0;
-    df::TargetApp app          = df::TargetApp::None;
-    df::ThemeMode appliedMode  = df::ThemeMode::Restore;
-    df::ThemeMode lastAutoMode = df::ThemeMode::Darkest;
-    bool           appliedSep   = false;
-    df::ThemeMode  candidate      = df::ThemeMode::Restore;
-    ULONGLONG      candidateSince = 0;
-    ULONGLONG      firstSampled   = 0;
+    DWORD         pid            = 0;
+    df::TargetApp app            = df::TargetApp::None;
+    df::ThemeMode appliedMode    = df::ThemeMode::Restore;
+    df::ThemeMode lastAutoMode   = df::ThemeMode::Darkest;
+    bool          appliedSep     = false;
+    df::ThemeMode candidate      = df::ThemeMode::Restore;
+    ULONGLONG     candidateSince = 0;
+    ULONGLONG     firstSampled   = 0;
 };
 
 struct PreloadInfo {
@@ -83,27 +83,27 @@ HWND          g_hSettingsWnd = nullptr;
 std::wstring  g_configPath;
 df::AppConfig g_cfg;
 
-UINT          g_msgApply  = 0;
+UINT          g_msgApply   = 0;
 UINT          g_msgPreload = 0;
-UINT          g_msgShowUi = 0;
-UINT          g_msgStop   = 0;
+UINT          g_msgShowUi  = 0;
+UINT          g_msgStop    = 0;
 
-HWINEVENTHOOK g_hEvCreate     = nullptr;
-HWINEVENTHOOK g_hEvShow       = nullptr;
-HWINEVENTHOOK g_hEvHide       = nullptr;
-HWINEVENTHOOK g_hEvName       = nullptr;
-HWINEVENTHOOK g_hEvFg         = nullptr;
-HWINEVENTHOOK g_hEvCaptureEnd = nullptr;
+HWINEVENTHOOK g_hEvCreate        = nullptr;
+HWINEVENTHOOK g_hEvShow          = nullptr;
+HWINEVENTHOOK g_hEvHide          = nullptr;
+HWINEVENTHOOK g_hEvName          = nullptr;
+HWINEVENTHOOK g_hEvFg            = nullptr;
+HWINEVENTHOOK g_hEvCaptureEnd    = nullptr;
 bool          g_themeWatchActive = false;
 ULONGLONG     g_fastWatchUntil   = 0;
 
 std::unordered_map<DWORD, df::TargetApp> g_pidCache;
-std::unordered_map<HWND, PatchedInfo>     g_patchedMain;
-std::unordered_map<HWND, ULONGLONG>       g_pendingMain;
-std::unordered_map<HWND, PatchedInfo>     g_patchedAux;
-std::unordered_map<DWORD, PreloadInfo>    g_preloads;
-std::unordered_map<int, df::ThemeMode>    g_lastTheme;
-ULONGLONG                                 g_lastPidCacheClear = 0;
+std::unordered_map<HWND, PatchedInfo>    g_patchedMain;
+std::unordered_map<HWND, ULONGLONG>      g_pendingMain;
+std::unordered_map<HWND, PatchedInfo>    g_patchedAux;
+std::unordered_map<DWORD, PreloadInfo>   g_preloads;
+std::unordered_map<int, df::ThemeMode>   g_lastTheme;
+ULONGLONG                                g_lastPidCacheClear = 0;
 
 constexpr int kClientW = 336;
 constexpr int kClientH = 236;
@@ -210,7 +210,6 @@ df::TargetApp GetAdobeAppForPid(DWORD pid) {
 
     HANDLE hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!hProc) {
-
         return df::TargetApp::None;
     }
 
@@ -404,28 +403,6 @@ df::ThemeMode ResolveThemeForWindow(HWND hwnd, PatchedInfo& info) {
     return sampled;
 }
 
-void ApplyDirectDwmTitleBar(HWND hwnd, df::ThemeMode mode) {
-    if (!IsWindow(hwnd)) return;
-
-    if (mode == df::ThemeMode::Restore) {
-        BOOL useDark = FALSE;
-        if (FAILED(DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof(useDark)))) {
-            DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, &useDark, sizeof(useDark));
-        }
-        COLORREF defClr = DWMWA_COLOR_DEFAULT;
-        DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &defClr, sizeof(defClr));
-        return;
-    }
-
-    const df::ThemePalette pal = df::GetPalette(mode);
-    BOOL useDark = pal.useDarkDwm ? TRUE : FALSE;
-
-    if (FAILED(DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof(useDark)))) {
-        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, &useDark, sizeof(useDark));
-    }
-    DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &pal.captionBg, sizeof(pal.captionBg));
-}
-
 bool SendThemeToMainWindow(HWND hwnd, df::ThemeMode mode) {
     const bool alreadyPatched = (GetPropW(hwnd, df::kPropPatched) != nullptr);
     const LPARAM flags = ApplyFlags();
@@ -528,10 +505,10 @@ bool HasPatchedMainForPid(DWORD pid) {
 }
 
 struct DiscoveredWindow {
-    HWND           hwnd;
-    DWORD          pid;
+    HWND          hwnd;
+    DWORD         pid;
     df::TargetApp app;
-    bool           hasMenu;
+    bool          hasMenu;
 };
 
 BOOL CALLBACK CollectAdobeWindowsProc(HWND hwnd, LPARAM lParam) {
@@ -583,7 +560,7 @@ void ProcessMainWindow(const DiscoveredWindow& w) {
     }
 
     const df::ThemeMode initialMode = LastKnownTheme(w.app);
-    ApplyDirectDwmTitleBar(w.hwnd, initialMode);
+    df::SetTitleBarColors(w.hwnd, initialMode);
 
     HMENU hMenu = GetMenu(w.hwnd);
     const bool menuReady = (hMenu != nullptr && GetMenuItemCount(hMenu) > 0);
@@ -617,7 +594,7 @@ void ProcessAuxWindow(const DiscoveredWindow& w) {
 
     if (!enabled) {
         if (it != g_patchedAux.end()) {
-            ApplyDirectDwmTitleBar(w.hwnd, df::ThemeMode::Restore);
+            df::SetTitleBarColors(w.hwnd, df::ThemeMode::Restore);
             g_patchedAux.erase(w.hwnd);
         }
         return;
@@ -634,10 +611,9 @@ void ProcessAuxWindow(const DiscoveredWindow& w) {
     }
 
     if (it == g_patchedAux.end() || it->second.pid != w.pid || it->second.appliedMode != targetMode) {
-        ApplyDirectDwmTitleBar(w.hwnd, targetMode);
+        df::SetTitleBarColors(w.hwnd, targetMode);
         if (GetPropW(w.hwnd, df::kPropStrippedCaption) != nullptr) {
-            COLORREF borderClr = (targetMode == df::ThemeMode::Light) ? df::colors::kSilver : df::colors::kBorder;
-            DwmSetWindowAttribute(w.hwnd, DWMWA_BORDER_COLOR, &borderClr, sizeof(borderClr));
+            df::SetAlertBorderColor(w.hwnd, targetMode);
         }
         g_patchedAux[w.hwnd] = { w.pid, w.app, targetMode, targetMode };
     }
@@ -719,7 +695,7 @@ void CheckAutoThemeChanges() {
 
         if (info.appliedMode != targetMode) {
             const bool live = (ThemeFromProp(hwndMain, df::kPropAppliedTheme) == targetMode);
-            if (!live) ApplyDirectDwmTitleBar(hwndMain, targetMode);
+            if (!live) df::SetTitleBarColors(hwndMain, targetMode);
             if (live || SendThemeToMainWindow(hwndMain, targetMode)) {
                 info.appliedMode = targetMode;
                 info.appliedSep  = g_cfg.menuBarSeparator;
@@ -728,10 +704,9 @@ void CheckAutoThemeChanges() {
             for (auto& akv : g_patchedAux) {
                 if (akv.second.pid != info.pid || !IsWindow(akv.first)) continue;
                 if (akv.second.appliedMode != targetMode) {
-                    ApplyDirectDwmTitleBar(akv.first, targetMode);
+                    df::SetTitleBarColors(akv.first, targetMode);
                     if (GetPropW(akv.first, df::kPropStrippedCaption) != nullptr) {
-                        COLORREF borderClr = (targetMode == df::ThemeMode::Light) ? df::colors::kSilver : df::colors::kBorder;
-                        DwmSetWindowAttribute(akv.first, DWMWA_BORDER_COLOR, &borderClr, sizeof(borderClr));
+                        df::SetAlertBorderColor(akv.first, targetMode);
                     }
                     akv.second.appliedMode  = targetMode;
                     akv.second.lastAutoMode = targetMode;
@@ -773,8 +748,8 @@ void PruneClosedWindows() {
 }
 
 void CALLBACK WinEventProc(
-    HWINEVENTHOOK , DWORD event, HWND hwnd,
-    LONG idObject, LONG idChild, DWORD , DWORD
+    HWINEVENTHOOK, DWORD event, HWND hwnd,
+    LONG idObject, LONG idChild, DWORD, DWORD
 ) {
     if (!g_serviceRunning || !hwnd || idObject != OBJID_WINDOW || idChild != CHILDID_SELF) return;
 
@@ -825,12 +800,11 @@ void CALLBACK WinEventProc(
             }
 
             if (!alreadySame) {
-                ApplyDirectDwmTitleBar(hwnd, targetMode);
+                df::SetTitleBarColors(hwnd, targetMode);
             }
 
             static bool s_inDirectInject = false;
             if (hMenu != nullptr && GetMenuItemCount(hMenu) > 0 && IsWindowVisible(hwnd) && !s_inDirectInject) {
-
                 if (GetPropW(hwnd, df::kPropPatched) == nullptr) {
                     s_inDirectInject = true;
                     if (SendThemeToMainWindow(hwnd, targetMode)) {
@@ -900,7 +874,7 @@ void RestoreAllPatchedWindows() {
     }
     for (const auto& kv : g_patchedAux) {
         if (IsWindow(kv.first)) {
-            ApplyDirectDwmTitleBar(kv.first, df::ThemeMode::Restore);
+            df::SetTitleBarColors(kv.first, df::ThemeMode::Restore);
         }
     }
     g_patchedMain.clear();
@@ -973,30 +947,24 @@ void RecreateUiFonts() {
 }
 
 void ApplySettingsDarkTitleBar(HWND hwnd) {
-    BOOL useDark = TRUE;
-    if (FAILED(DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &useDark, sizeof(useDark)))) {
-        DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE_OLD, &useDark, sizeof(useDark));
-    }
+    df::SetImmersiveDarkMode(hwnd, true);
     COLORREF cap = kUiTitleBg;
     DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &cap, sizeof(cap));
 }
 
-HWND CreateClassicCtrl(
-    HWND hParent, const wchar_t* cls, const wchar_t* text,
-    DWORD style, int x, int y, int w, int h, int id
-) {
-    HWND hCtrl = CreateWindowExW(
-        0, cls, text, WS_CHILD | WS_VISIBLE | style,
-        S(x), S(y), S(w), S(h),
+// Created without a size; LayoutSettingsControls places them.
+HWND CreateSettingsButton(HWND hParent, const wchar_t* text, DWORD style, int id) {
+    return CreateWindowExW(
+        0, L"BUTTON", text, WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
+        0, 0, 0, 0,
         hParent, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
         GetModuleHandleW(nullptr), nullptr
     );
-    if (hCtrl) {
+}
 
-        SetWindowTheme(hCtrl, L"", L"");
-        SendMessageW(hCtrl, WM_SETFONT, reinterpret_cast<WPARAM>(g_hUiFont), FALSE);
-    }
-    return hCtrl;
+void CreateCheckBox(HWND hParent, const wchar_t* text, int id) {
+    HWND hCtrl = CreateSettingsButton(hParent, text, BS_AUTOCHECKBOX, id);
+    if (hCtrl) SetWindowTheme(hCtrl, L"", L"");
 }
 
 void LayoutSettingsControls(HWND hwnd) {
@@ -1087,6 +1055,11 @@ LRESULT CALLBACK ClassicBtnSubclassProc(
     return DefSubclassProc(hwnd, uMsg, wParam, lParam);
 }
 
+void CreateActionButton(HWND hParent, const wchar_t* text, int id) {
+    HWND hCtrl = CreateSettingsButton(hParent, text, BS_OWNERDRAW, id);
+    if (hCtrl) SetWindowSubclass(hCtrl, ClassicBtnSubclassProc, 1, 0);
+}
+
 void DrawClassicActionButton(const DRAWITEMSTRUCT* dis, const wchar_t* label) {
     HDC hdc = dis->hDC;
     RECT rc = dis->rcItem;
@@ -1107,7 +1080,6 @@ void DrawClassicActionButton(const DRAWITEMSTRUCT* dis, const wchar_t* label) {
     DeleteObject(hbrFill);
 
     if (disabled) {
-
         HPEN hPen = CreatePen(PS_SOLID, 1, kUiGroupBorder);
         HPEN hOldPen = static_cast<HPEN>(SelectObject(hdc, hPen));
         HBRUSH hOldBr = static_cast<HBRUSH>(SelectObject(hdc, GetStockObject(HOLLOW_BRUSH)));
@@ -1116,7 +1088,6 @@ void DrawClassicActionButton(const DRAWITEMSTRUCT* dis, const wchar_t* label) {
         SelectObject(hdc, hOldPen);
         DeleteObject(hPen);
     } else {
-
         HPEN hPenTL = CreatePen(PS_SOLID, 1, pressed ? kBtnLo : kBtnHi);
         HPEN hPenBR = CreatePen(PS_SOLID, 1, pressed ? kBtnHi : kBtnLo);
         HPEN hOldPen = static_cast<HPEN>(SelectObject(hdc, hPenTL));
@@ -1312,36 +1283,18 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPa
             if (g_msgShowUi) ChangeWindowMessageFilterEx(hwnd, g_msgShowUi, MSGFLT_ALLOW, nullptr);
             if (g_msgStop)   ChangeWindowMessageFilterEx(hwnd, g_msgStop,   MSGFLT_ALLOW, nullptr);
 
-            CreateClassicCtrl(hwnd, L"BUTTON", L"Premiere Pro",  BS_AUTOCHECKBOX | WS_TABSTOP,  24,  30, 142, 20, IDC_CHK_PREMIERE);
-            CreateClassicCtrl(hwnd, L"BUTTON", L"After Effects", BS_AUTOCHECKBOX | WS_TABSTOP, 174,  30, 136, 20, IDC_CHK_AE);
-            CreateClassicCtrl(hwnd, L"BUTTON", L"Media Encoder", BS_AUTOCHECKBOX | WS_TABSTOP,  24,  52, 142, 20, IDC_CHK_ENCODER);
-            CreateClassicCtrl(hwnd, L"BUTTON", L"Audition",      BS_AUTOCHECKBOX | WS_TABSTOP, 174,  52, 136, 20, IDC_CHK_AUDITION);
+            CreateCheckBox(hwnd, L"Premiere Pro",  IDC_CHK_PREMIERE);
+            CreateCheckBox(hwnd, L"After Effects", IDC_CHK_AE);
+            CreateCheckBox(hwnd, L"Media Encoder", IDC_CHK_ENCODER);
+            CreateCheckBox(hwnd, L"Audition",      IDC_CHK_AUDITION);
 
-            CreateClassicCtrl(hwnd, L"BUTTON", L"Show menu bar separator",          BS_AUTOCHECKBOX | WS_TABSTOP, 24, 112, 286, 20, IDC_CHK_SEPARATOR);
-            CreateClassicCtrl(hwnd, L"BUTTON", L"Start automatically with Windows", BS_AUTOCHECKBOX | WS_TABSTOP, 24, 134, 286, 20, IDC_CHK_STARTUP);
+            CreateCheckBox(hwnd, L"Show menu bar separator",          IDC_CHK_SEPARATOR);
+            CreateCheckBox(hwnd, L"Start automatically with Windows", IDC_CHK_STARTUP);
 
-            HWND hStart = CreateWindowExW(
-                0, L"BUTTON", L"Start Service",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                S(12), S(174), S(152), S(28),
-                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_START)),
-                GetModuleHandleW(nullptr), nullptr
-            );
-            if (hStart) {
-                SetWindowSubclass(hStart, ClassicBtnSubclassProc, 1, 0);
-            }
+            CreateActionButton(hwnd, L"Start Service", IDC_BTN_START);
+            CreateActionButton(hwnd, L"Stop Service",  IDC_BTN_STOP);
 
-            HWND hStop = CreateWindowExW(
-                0, L"BUTTON", L"Stop Service",
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
-                S(172), S(174), S(152), S(28),
-                hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_STOP)),
-                GetModuleHandleW(nullptr), nullptr
-            );
-            if (hStop) {
-                SetWindowSubclass(hStop, ClassicBtnSubclassProc, 1, 0);
-            }
-
+            LayoutSettingsControls(hwnd);
             SyncControlsFromConfig(hwnd);
             ResizeWindowToClient(hwnd, kClientW, kClientH, true);
             return 0;
@@ -1557,7 +1510,6 @@ LRESULT CALLBACK SettingsWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPa
         }
 
         case WM_CLOSE:
-
             if (g_serviceRunning) {
                 ShowWindow(hwnd, SW_HIDE);
                 TrimWorkingSet();
@@ -1597,10 +1549,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
     const bool startBackground = HasArg(lpCmdLine, L"--background") || HasArg(lpCmdLine, L"/background");
     const bool requestStop     = HasArg(lpCmdLine, L"--stop")       || HasArg(lpCmdLine, L"/stop");
 
-    g_msgApply  = RegisterWindowMessageW(df::kMsgApplyName);
+    g_msgApply   = RegisterWindowMessageW(df::kMsgApplyName);
     g_msgPreload = RegisterWindowMessageW(df::kMsgPreloadName);
-    g_msgShowUi = RegisterWindowMessageW(df::kMsgShowUiName);
-    g_msgStop   = RegisterWindowMessageW(df::kMsgStopName);
+    g_msgShowUi  = RegisterWindowMessageW(df::kMsgShowUiName);
+    g_msgStop    = RegisterWindowMessageW(df::kMsgStopName);
 
     HANDLE hMutex = CreateMutexW(nullptr, TRUE, df::kMutexName);
     if (!hMutex) {
@@ -1679,7 +1631,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
     }
 
     if (startBackground) {
-
         if (!HasAnyAppEnabled()) {
             DestroyWindow(g_hSettingsWnd);
             CloseHandle(hMutex);
@@ -1688,7 +1639,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR lpCmdLine, int) {
         StartService(g_hSettingsWnd);
         TrimWorkingSet();
     } else {
-
         ShowAndFocusSettings(g_hSettingsWnd);
     }
 
